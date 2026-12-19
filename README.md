@@ -4,6 +4,8 @@
 
 正式站：[starcorridor.waxen233.top](https://starcorridor.waxen233.top/)
 
+itch.io 发行页：[waxen233.itch.io/star-sound-corridor](https://waxen233.itch.io/star-sound-corridor)
+
 ## 游戏内容
 
 - 10 位可操作角色，各有独立的武器、攻击手感与终极技能。
