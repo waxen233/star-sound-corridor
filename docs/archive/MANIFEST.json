@@ -1,0 +1,25 @@
+{
+  "package": "star_corridor_module3_pack.zip",
+  "files": [
+    {
+      "path": "AGENTS_MODULE3_META_AND_VFX_SPEC.md",
+      "bytes": 9519,
+      "md5": "dea13a591d86"
+    },
+    {
+      "path": "README_MODULE3.md",
+      "bytes": 554,
+      "md5": "560f75e65507"
+    },
+    {
+      "path": "public/assets/sprites/hero_attack_vfx_sheet.json",
+      "bytes": 17670,
+      "md5": "ad961beb192a"
+    },
+    {
+      "path": "public/assets/sprites/hero_attack_vfx_sheet.png",
+      "bytes": 2046385,
+      "md5": "5ff13cac654b"
+    }
+  ]
+}

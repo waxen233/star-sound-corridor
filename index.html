@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>星音回廊</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ff5c93'/%3E%3Cstop offset='55%25' stop-color='%2338bdf8'/%3E%3Cstop offset='100%25' stop-color='%23f59e0b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='14' fill='%230b0914'/%3E%3Cpath d='M32 6 L38.5 25.5 L58 32 L38.5 38.5 L32 58 L25.5 38.5 L6 32 L25.5 25.5 Z' fill='url(%23g)'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23fff8e7'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <div id="sc-app" class="sc-stage">
+    <!-- 极轻暗色金属颗粒噪点覆层（零毛玻璃） -->
+    <div class="sc-grain-overlay" aria-hidden="true"></div>
+
+    <!-- 番剧斜切大招 Cut-in 横幅（优先加载 2D 海报，缺省自动回退像素攻击帧） -->
+    <div id="sc-ult-cutin" class="sc-ult-cutin" hidden aria-hidden="true">
+      <div class="sc-cutin-band">
+        <img id="sc-cutin-poster" class="sc-cutin-poster" alt="" hidden />
+        <canvas id="sc-cutin-canvas" class="sc-cutin-canvas" width="160" height="160"></canvas>
+        <div class="sc-cutin-text">
+          <span id="sc-cutin-char" class="sc-cutin-char">千早爱音</span>
+          <strong id="sc-cutin-name" class="sc-cutin-name">星海安可</strong>
+          <em id="sc-cutin-quote" class="sc-cutin-quote">星海安可 · 全场看我！</em>
+        </div>
+      </div>
+    </div>
+
+    <!-- 角色头顶轻量像素气泡台词（1.8s 自动淡出） -->
+    <div id="sc-speech-bubble" class="sc-speech-bubble" hidden aria-hidden="true">
+      <span id="sc-speech-txt"></span>
+    </div>
+
+    <!-- 顶部正中：波次进度条 / 首领宽幅血条（带 50% 狂暴刻线）/ 星能共鸣提示 -->
+    <header id="sc-top-center" class="sc-top-center" hidden>
+      <div id="sc-wave-panel" class="sc-wave-panel">
+        <div class="sc-wave-top">
+          <span id="sc-stage-code" class="sc-stage-code">第 1 关</span>
+          <span id="sc-scene-name" class="sc-scene-name">星屑浮空回廊</span>
+          <strong id="sc-countdown-val" class="sc-cd-val">00:32</strong>
+        </div>
+        <div id="sc-countdown-box" class="sc-wave-prog-track">
+          <div id="sc-stage-prog-fill" class="sc-wave-prog-fill"></div>
+        </div>
+      </div>
+
+      <div id="sc-boss-bar" class="sc-boss-bar" hidden>
+        <div class="sc-boss-head">
+          <strong id="sc-boss-name">星廊守卫 · 失谐龙骑</strong>
+          <span id="sc-boss-hp-txt">1450 / 1450</span>
+        </div>
+        <div class="sc-boss-track">
+          <div id="sc-boss-fill" class="sc-boss-fill"></div>
+          <div class="sc-boss-half-mark" title="50% 狂暴转阶段阈值"><span>50% 狂暴线</span></div>
+        </div>
+      </div>
+
+      <div id="sc-fever-pill" class="sc-fever-pill" hidden>
+        <span>星能狂热爆发 · 移速 +20% · 武装 +25%</span>
+        <strong id="sc-fever-time">8.0秒</strong>
+      </div>
+    </header>
+
+    <!-- 左上角 HUD：像素微头像 + 斜切血条(含白条延迟缓冲) + 2×6 构筑矩阵 -->
+    <aside id="sc-hud-tl" class="sc-hud-tl" hidden>
+      <div class="sc-hud-card">
+        <div class="sc-hero-row">
+          <div id="sc-hud-avatar-wrap" class="sc-hud-avatar-wrap" title="当前行者">
+            <canvas id="sc-hud-avatar-canvas" class="sc-hud-avatar-canvas" width="56" height="56"></canvas>
+          </div>
+          <div class="sc-bars-col">
+            <div class="sc-name-line">
+              <strong id="sc-hud-char">千早爱音</strong>
+              <span id="sc-hud-lv" class="sc-lv-tag">1 级</span>
+            </div>
+            <div class="sc-bar-wrap sc-hp-wrap">
+              <div id="sc-hp-lag" class="sc-bar-fill sc-hp-lag"></div>
+              <div id="sc-hp-fill" class="sc-bar-fill sc-hp-fill"></div>
+              <div id="sc-shield-fill" class="sc-bar-fill sc-shield-fill"></div>
+              <span id="sc-hp-txt" class="sc-bar-txt">生命 115 / 115</span>
+            </div>
+            <div class="sc-bar-wrap sc-xp-wrap">
+              <div id="sc-xp-fill" class="sc-bar-fill sc-xp-fill"></div>
+              <span id="sc-xp-txt" class="sc-bar-txt">经验 0 / 32</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2 行 × 6 列紧凑构筑矩阵（上排 6 武装，下排 6 祝福/秘宝） -->
+        <div class="sc-matrix-wrap">
+          <div id="sc-matrix-weapons" class="sc-matrix-row" aria-label="已装备主动武装"></div>
+          <div id="sc-matrix-boons" class="sc-matrix-row" aria-label="已获取祝福与秘宝"></div>
+        </div>
+        <div id="sc-synergy-strip" class="sc-synergy-strip"></div>
+      </div>
+    </aside>
+
+    <!-- 右上角 HUD：金币、击杀、星能共鸣槽、静音/暂停/构筑 -->
+    <aside id="sc-hud-tr" class="sc-hud-tr" hidden>
+      <div class="sc-stat-strip">
+        <div class="sc-stat-box sc-gold-box">
+          <span id="sc-ico-coin" class="sc-ico-slot"></span>
+          <strong id="sc-hud-gold">0</strong>
+        </div>
+        <div class="sc-stat-box sc-crystal-hud-box" title="本局星辉结晶">
+          <span id="sc-ico-crystal" class="sc-ico-slot"></span>
+          <strong id="sc-hud-crystal">0</strong>
+          <span id="sc-hud-crystal-cap" style="font-size:10px;opacity:0.72;margin-left:4px;color:#94a3b8" hidden>已达本局上限</span>
+        </div>
+        <div class="sc-stat-box">
+          <span class="sc-stat-k">击杀</span>
+          <strong id="sc-hud-kills">0</strong>
+        </div>
+        <div id="sc-combo-box" class="sc-stat-box sc-combo-box" hidden>
+          <span class="sc-stat-k">连击</span>
+          <strong id="sc-hud-combo">0</strong>
+        </div>
+      </div>
+
+      <div class="sc-heat-box" title="星能共鸣">
+        <span class="sc-heat-label">星能共鸣</span>
+        <div class="sc-heat-track"><div id="sc-heat-fill" class="sc-heat-fill"></div></div>
+        <strong id="sc-heat-val">0%</strong>
+      </div>
+
+      <div class="sc-hud-actions">
+        <button id="sc-btn-build" class="sc-icon-btn" type="button" title="武装与羁绊详情">构筑</button>
+        <button id="sc-btn-mute" class="sc-icon-btn" type="button" title="静音切换"></button>
+        <button id="sc-btn-pause" class="sc-icon-btn" type="button" title="暂停"></button>
+      </div>
+    </aside>
+
+    <!-- 中央横幅通知 -->
+    <div id="sc-banner" class="sc-banner" hidden>
+      <strong id="sc-banner-title">第 1 关</strong>
+      <span id="sc-banner-sub">第 1 章 · 星屑浮空回廊</span>
+    </div>
+
+    <!-- 幕间秘宝商铺快捷操作条 -->
+    <div id="sc-intermission-bar" class="sc-intermission-bar" hidden>
+      <button id="sc-btn-open-shop" class="sc-btn sc-btn-amber" type="button">打开裂隙秘宝商铺</button>
+      <button id="sc-btn-next-stage-quick" class="sc-btn sc-btn-accent" type="button">进入下一关</button>
+    </div>
+
+    <!-- 左半屏任意位置浮动虚拟摇杆层 -->
+    <div id="sc-joy-zone" class="sc-joy-zone" hidden>
+      <div id="sc-joy-base" class="sc-joy-base" hidden>
+        <div id="sc-joy-knob" class="sc-joy-knob"></div>
+      </div>
+    </div>
+
+    <!-- 右下角实体键：闪避冷却圆环 & 大招仪表盘 -->
+    <div id="sc-action-orbs" class="sc-action-orbs" hidden>
+      <button id="sc-btn-dash" class="sc-orb sc-orb-dash" type="button">
+        <svg class="sc-dash-ring" viewBox="0 0 76 76" aria-hidden="true">
+          <circle class="sc-ult-track" cx="38" cy="38" r="32" />
+          <circle id="sc-dash-arc" class="sc-dash-arc" cx="38" cy="38" r="32" />
+        </svg>
+        <span class="sc-orb-main">闪避</span>
+        <span id="sc-dash-cd" class="sc-orb-sub">空格</span>
+      </button>
+      <button id="sc-btn-ult" class="sc-orb sc-orb-ult" type="button">
+        <svg class="sc-ult-ring" viewBox="0 0 92 92" aria-hidden="true">
+          <circle class="sc-ult-track" cx="46" cy="46" r="38" />
+          <circle id="sc-ult-arc" class="sc-ult-arc" cx="46" cy="46" r="38" />
+        </svg>
+        <span class="sc-ult-groove" aria-hidden="true"></span>
+        <span class="sc-orb-main">大招</span>
+        <span id="sc-ult-pct" class="sc-orb-sub">0%</span>
+      </button>
+    </div>
+
+    <!-- 1. 大厅（v5 异界星图：左 10 大异界章节海报 + 右 2D 海报与 176×176 像素双显） -->
+    <section id="sc-title-modal" class="sc-lobby">
+      <header class="sc-lobby-nav">
+        <div class="sc-brand-wrap">
+          <h1 class="sc-brand-title" data-text="星音回廊">星音回廊</h1>
+          <span class="sc-brand-tag">异界星图</span>
+        </div>
+        <nav class="sc-lobby-nav-btns">
+          <div class="sc-crystal-pill" title="永久局外货币：星辉结晶（用于角色养成天赋树）">
+            <span id="sc-lobby-crystal-ico" class="sc-ico-slot"></span>
+            <span>星辉结晶</span>
+            <strong id="sc-lobby-crystals-val">0</strong>
+          </div>
+          <button id="sc-btn-talent-title" class="sc-nav-btn sc-nav-talent" type="button">角色养成</button>
+          <button id="sc-btn-rank-title" class="sc-nav-btn" type="button">星音排行榜</button>
+          <button id="sc-btn-local-title" class="sc-nav-btn sc-nav-local" type="button">本地战绩</button>
+          <button id="sc-btn-codex-title" class="sc-nav-btn" type="button">星音图鉴</button>
+          <button id="sc-btn-sound-title" class="sc-nav-btn" type="button">声音设置</button>
+          <button id="sc-btn-debug-nav" class="sc-nav-btn sc-nav-debug" type="button" hidden>调试面板 (F9)</button>
+        </nav>
+      </header>
+
+      <main class="sc-lobby-main">
+        <!-- 左栏（44%）：异界章节选择（16:9 海报 + 前景天气粒子 + 10 章节网格） -->
+        <section class="sc-lobby-col sc-stage-col">
+          <div class="sc-col-head">
+            <span class="sc-kicker">异界章节选择</span>
+            <span id="sc-stage-range-badge" class="sc-range-badge">第 1 章 · 0/15 关</span>
+          </div>
+
+          <div class="sc-stage-poster">
+            <img id="sc-stage-poster-img" class="sc-stage-poster-img" src="./assets/posters/stages/stage_01_starlight_corridor.webp" alt="异界章节场景海报" />
+            <canvas id="sc-stage-preview-canvas" class="sc-stage-preview-canvas"></canvas>
+            <div class="sc-stage-poster-fade" aria-hidden="true"></div>
+            <div class="sc-stage-poster-info">
+              <div class="sc-sp-title-row">
+                <h2 id="sc-stage-title">星屑浮空回廊</h2>
+                <span id="sc-stage-boss-tag" class="sc-boss-tag">关底首领 · 星海指挥官</span>
+              </div>
+              <p id="sc-stage-subtitle" class="sc-stage-subtitle">漂浮在星海边缘的残破回廊，星尘缓缓坠落</p>
+              <div id="sc-stage-tags" class="sc-tag-row"></div>
+            </div>
+          </div>
+
+          <div id="sc-stage-strip" class="sc-stage-grid" aria-label="十大异界章节选择列表"></div>
+        </section>
+
+        <!-- 右栏（56%）：异界行者整备台（底层 2D 海报 + 暗色遮罩 + 176×176 固定像素试演台） -->
+        <section class="sc-lobby-col sc-hero-col">
+          <div class="sc-col-head">
+            <span class="sc-kicker">异界行者整备台</span>
+            <div id="sc-band-tabs" class="sc-band-tabs" role="tablist">
+              <button class="sc-band-tab is-active" data-band="all" type="button">全部行者</button>
+              <button class="sc-band-tab" data-band="mygo" type="button">MyGO!!!!!</button>
+              <button class="sc-band-tab" data-band="ave_mujica" type="button">Ave Mujica</button>
+            </div>
+          </div>
+
+          <div id="sc-hero-showcase" class="sc-hero-showcase">
+            <!-- 缺失 2D 角色海报时的极简英文水印 + 主题斜向光束兜底层 -->
+            <div id="sc-hero-watermark" class="sc-hero-watermark" aria-hidden="true"></div>
+            <!-- 底层：满版高清 2D 角色海报（支持 .png/.jpg/.webp 容错） -->
+            <img id="sc-hero-poster" class="sc-hero-poster" alt="" hidden />
+            <!-- 中层：平滑暗色渐隐遮罩 -->
+            <div class="sc-hero-poster-mask" aria-hidden="true"></div>
+
+            <!-- 前景：上左角色情报 + 下左无框 144×144 像素试演台与终极大招 -->
+            <div class="sc-hero-fg">
+              <div class="sc-hero-intel">
+                <div class="sc-hi-top">
+                  <span class="sc-hero-accent-bar" aria-hidden="true"></span>
+                  <h2 id="sc-hero-name">千早爱音</h2>
+                  <span id="sc-hero-band" class="sc-band-pill">MyGO!!!!!</span>
+                </div>
+                <div id="sc-hero-weapon" class="sc-hero-weapon-line">星光吉他大剑</div>
+                <div id="sc-hero-tags" class="sc-tag-row"></div>
+                <p id="sc-hero-summary" class="sc-hero-summary"></p>
+                <div id="sc-hero-stats" class="sc-stat-bars"></div>
+              </div>
+
+              <div class="sc-hero-bottom-row">
+                <div class="sc-audition-col">
+                  <div id="sc-hero-stage-box" class="sc-hero-stage-box" title="点击演示三段攻击动作">
+                    <canvas id="sc-hero-preview-canvas" class="sc-hero-preview-canvas"></canvas>
+                  </div>
+                  <button id="sc-btn-demo-attack" class="sc-audition-btn" type="button">演示攻击</button>
+                </div>
+
+                <div class="sc-hero-ult-box">
+                  <strong id="sc-hero-ult-name">终极大招 · 星海安可</strong>
+                  <span id="sc-hero-ult-desc"></span>
+                  <em id="sc-hero-unlock-hint" class="sc-hero-unlock-hint"></em>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="sc-hero-strip" class="sc-hero-strip" aria-label="十位异界行者头像列表"></div>
+        </section>
+      </main>
+
+      <footer class="sc-lobby-foot">
+        <div class="sc-lobby-foot-hint">方向键 / 触屏摇杆移动 · 空格闪避 · Q / E 释放大招 · 全程自动锁敌</div>
+        <div class="sc-lobby-foot-actions">
+          <button id="sc-btn-resume-save" class="sc-lobby-ghost-cta" type="button" hidden>继续上次探索</button>
+          <button id="sc-btn-start" class="sc-lobby-primary-cta" type="button">踏入星域</button>
+        </div>
+      </footer>
+    </section>
+
+    <!-- 2. 局内升级三选一（保留实体唱片滑出动效 + 重投/排除） -->
+    <section id="sc-draft-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-draft-panel">
+        <div class="sc-panel-head">
+          <div>
+            <span class="sc-tape-sticker sc-tape-tilt">升级强化 · 秘典三选一</span>
+            <h2>选择星域强化秘典</h2>
+          </div>
+          <div class="sc-draft-tools">
+            <button id="sc-btn-draft-reroll" class="sc-btn sc-btn-amber" type="button">重投 (3)</button>
+            <button id="sc-btn-draft-banish" class="sc-btn sc-btn-dark" type="button" disabled>排除 (3)</button>
+            <span class="sc-hint-tag">点击预览 · 再点确认 · 键盘 1 / 2 / 3</span>
+          </div>
+        </div>
+        <div id="sc-draft-grid" class="sc-vinyl-grid"></div>
+      </div>
+    </section>
+
+    <!-- 3. 中央幕间商店：裂隙秘宝商铺（LED 指示灯 + 底部 6 槽已有武装比对） -->
+    <section id="sc-shop-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-pedalboard">
+        <span class="sc-rivet sc-rivet-tl"></span>
+        <span class="sc-rivet sc-rivet-tr"></span>
+        <span class="sc-rivet sc-rivet-bl"></span>
+        <span class="sc-rivet sc-rivet-br"></span>
+        <div class="sc-panel-head sc-pedal-head">
+          <div>
+            <span class="sc-tape-sticker">幕间整备 · 裂隙秘宝商铺</span>
+            <h2>裂隙秘宝商铺</h2>
+          </div>
+          <div id="sc-shop-synergy" class="sc-shop-synergy"></div>
+        </div>
+
+        <div id="sc-shop-grid" class="sc-pedal-grid"></div>
+
+        <div class="sc-pedal-foot">
+          <div class="sc-shop-owned-wrap">
+            <span class="sc-shop-owned-label">当前武装</span>
+            <div id="sc-shop-owned-strip" class="sc-shop-owned-strip"></div>
+          </div>
+          <div class="sc-pedal-wallet">
+            <span id="sc-shop-coin-ico" class="sc-ico-slot"></span>
+            <strong id="sc-shop-gold">0</strong>
+            <button id="sc-btn-shop-refresh" class="sc-btn sc-btn-paper" type="button">刷新（12 金币）</button>
+            <button id="sc-btn-shop-close" class="sc-btn sc-btn-dark" type="button">收起</button>
+            <button id="sc-btn-shop-next" class="sc-btn sc-btn-accent" type="button">进入下一关</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. 暂停与声音设置面板 -->
+    <section id="sc-pause-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-pause-panel">
+        <span class="sc-tape-sticker">探索暂停</span>
+        <h2 id="sc-pause-title">探索暂停</h2>
+        <div class="sc-audio-box">
+          <div class="sc-audio-row">
+            <button id="sc-btn-bgm-toggle" class="sc-audio-toggle" type="button" title="背景音乐独立开关">音乐：开</button>
+            <input id="sc-bgm-slider" type="range" min="0" max="100" value="65" />
+            <strong id="sc-bgm-val">65%</strong>
+          </div>
+          <div class="sc-audio-row">
+            <button id="sc-btn-sfx-toggle" class="sc-audio-toggle" type="button" title="战斗音效独立开关">音效：开</button>
+            <input id="sc-sfx-slider" type="range" min="0" max="100" value="80" />
+            <strong id="sc-sfx-val">80%</strong>
+          </div>
+        </div>
+        <div class="sc-pause-actions">
+          <button id="sc-btn-resume" class="sc-btn sc-btn-accent" type="button">继续探索</button>
+          <button id="sc-btn-quit" class="sc-btn sc-btn-dark" type="button">返回星图</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 第 15 关（硬核通道） / 第 20 关（无尽裂隙）三段递进里程碑弹窗 -->
+    <section id="sc-milestone-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-milestone-panel">
+        <span id="sc-milestone-kicker" class="sc-tape-sticker">第 15 关 · 章节通关</span>
+        <h2 id="sc-milestone-title">关底首领讨伐成功！</h2>
+        <p id="sc-milestone-desc" class="sc-milestone-desc">已完成本章节全部 15 关挑战，可平安归来记录评级印章，或继承当前构筑踏入异界硬核通道（第 16 ~ 20 关）。</p>
+        <div class="sc-milestone-actions">
+          <button id="sc-btn-endless" class="sc-btn sc-btn-amber" type="button">踏入异界硬核通道（第 16 ~ 20 关）</button>
+          <button id="sc-btn-finish-run" class="sc-btn sc-btn-accent" type="button">平安归来并结算战报</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 结算画面：撕裂边实体异界探索战报（倾斜盖章 + 伤害条 + 本局高光评价 + 榜单） -->
+    <section id="sc-report-modal" class="sc-overlay" hidden>
+      <div class="sc-ticket">
+        <div class="sc-ticket-main">
+          <div class="sc-ticket-head">
+            <div>
+              <span id="sc-rep-kicker" class="sc-ticket-kicker">星音回廊 · 异界探索战报</span>
+              <h2 id="sc-rep-title">异界探索战报</h2>
+            </div>
+            <div id="sc-rep-stamp" class="sc-grade-stamp">S</div>
+          </div>
+
+          <div class="sc-ticket-metrics">
+            <div class="sc-tm"><label>抵达关卡</label><strong id="sc-rep-stage">第 1 关</strong></div>
+            <div class="sc-tm"><label>最终积分</label><strong id="sc-rep-score">0</strong></div>
+            <div class="sc-tm"><label>击退敌人</label><strong id="sc-rep-kills">0</strong></div>
+            <div class="sc-tm"><label>星辉结晶</label><strong id="sc-rep-crystals" style="color:#38bdf8">+0</strong></div>
+            <div class="sc-tm"><label>探索时长</label><strong id="sc-rep-time">00:00</strong></div>
+          </div>
+
+          <div class="sc-ticket-split">
+            <div class="sc-dmg-col">
+              <h3>伤害占比构成</h3>
+              <div id="sc-rep-dmg-bars" class="sc-dmg-bars"></div>
+            </div>
+            <div class="sc-rank-col">
+              <h3 id="sc-rep-rank-title">星音排行榜 前 5 名</h3>
+              <div id="sc-rep-rank-list" class="sc-mini-rank"></div>
+              <form id="sc-upload-form" class="sc-upload-form">
+                <input id="sc-player-name" type="text" maxlength="12" placeholder="输入行者代号上榜" />
+                <button id="sc-btn-upload" class="sc-btn sc-btn-accent" type="submit">上传成绩</button>
+              </form>
+              <span id="sc-upload-msg" class="sc-upload-msg"></span>
+            </div>
+          </div>
+
+          <div id="sc-rep-highlight" class="sc-rep-highlight">本局高光评价加载中...</div>
+
+          <div class="sc-ticket-actions">
+            <button id="sc-btn-retry" class="sc-btn sc-btn-accent" type="button">再次挑战</button>
+            <button id="sc-btn-report-home" class="sc-btn sc-btn-dark" type="button">返回星图</button>
+          </div>
+        </div>
+
+        <div class="sc-ticket-stub">
+          <div class="sc-barcode" aria-hidden="true"></div>
+          <span id="sc-rep-serial" class="sc-serial">星域档案 2026-001</span>
+          <span id="sc-rep-char-stub" class="sc-stub-char">千早爱音</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. 当前构筑与羁绊详情弹窗 -->
+    <section id="sc-build-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-build-panel">
+        <div class="sc-panel-head">
+          <h2>当前武装与共鸣羁绊</h2>
+          <button id="sc-btn-close-build" class="sc-btn sc-btn-dark" type="button">关闭</button>
+        </div>
+        <div id="sc-build-synergies" class="sc-build-synergies"></div>
+        <div id="sc-build-weapons" class="sc-build-weapons"></div>
+      </div>
+    </section>
+
+    <!-- 8. 星音排行榜完整弹窗 -->
+    <section id="sc-rank-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-rank-panel">
+        <div class="sc-panel-head">
+          <h2>星音排行榜 · 全球行者战绩</h2>
+          <button id="sc-btn-close-rank" class="sc-btn sc-btn-dark" type="button">关闭</button>
+        </div>
+        <div id="sc-rank-list" class="sc-rank-list">加载中...</div>
+      </div>
+    </section>
+
+    <!-- 8.5 本地战绩存档：每局自动记录，可逐条删除 -->
+    <section id="sc-local-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-local-panel">
+        <div class="sc-panel-head">
+          <div>
+            <span class="sc-local-kicker">本机档案室 / 离线可用</span>
+            <h2>本地战绩存档</h2>
+          </div>
+          <div class="sc-local-head-tools">
+            <span id="sc-local-feedback" class="sc-local-feedback" role="status"></span>
+            <button id="sc-btn-close-local" class="sc-btn sc-btn-dark" type="button">关闭</button>
+          </div>
+        </div>
+        <div id="sc-local-summary" class="sc-local-summary"></div>
+        <div id="sc-local-list" class="sc-local-list"></div>
+        <p class="sc-local-note">每局真实对局结算后自动记录，最多保留最近 200 场。仅存于当前浏览器，清理站点数据会一起移除；删除本地记录不影响已上传到星音在线榜的成绩。</p>
+      </div>
+    </section>
+
+    <!-- 9. 星音图鉴弹窗 -->
+    <section id="sc-codex-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-codex-panel">
+        <div class="sc-panel-head">
+          <div>
+            <span class="sc-tape-sticker">星域档案 · 武装与魔物图鉴</span>
+            <h2>星音图鉴</h2>
+          </div>
+          <button id="sc-btn-close-codex" class="sc-btn sc-btn-dark" type="button">关闭</button>
+        </div>
+        <div id="sc-codex-body" class="sc-codex-body"></div>
+      </div>
+    </section>
+
+    <!-- 10. 角色养成：三栏专属天赋树弹窗 -->
+    <section id="sc-talent-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-talent-panel">
+        <div class="sc-panel-head sc-talent-head">
+          <div class="sc-talent-head-l">
+            <span class="sc-tape-sticker">永久局外养成 · 专属天赋树</span>
+            <h2>角色养成</h2>
+          </div>
+          <div class="sc-talent-head-r">
+            <div class="sc-crystal-pill">
+              <span id="sc-talent-crystal-ico" class="sc-ico-slot"></span>
+              <span>余额</span>
+              <strong id="sc-talent-crystals-val">0</strong>
+            </div>
+            <button id="sc-btn-close-talent" class="sc-btn sc-btn-dark" type="button">关闭</button>
+          </div>
+        </div>
+
+        <div class="sc-talent-layout">
+          <!-- 左栏：当前行者预览与切换 -->
+          <aside class="sc-talent-hero-col">
+            <div class="sc-talent-hero-switch">
+              <button id="sc-talent-prev" class="sc-talent-arrow" type="button" aria-label="上一位行者">‹</button>
+              <div class="sc-talent-avatar-frame">
+                <canvas id="sc-talent-avatar-canvas" width="96" height="96"></canvas>
+              </div>
+              <button id="sc-talent-next" class="sc-talent-arrow" type="button" aria-label="下一位行者">›</button>
+            </div>
+            <strong id="sc-talent-hero-name" class="sc-talent-hero-name">千早爱音</strong>
+            <span id="sc-talent-hero-band" class="sc-talent-hero-band">MyGO!!!!!</span>
+            <div id="sc-talent-progress" class="sc-talent-progress">已激活 0 / 10 节点</div>
+            <div id="sc-talent-bonus-list" class="sc-talent-bonus-list"></div>
+          </aside>
+
+          <!-- 中栏：纵向 3 列 × 4 层树状节点面板 -->
+          <div class="sc-talent-tree-col">
+            <div id="sc-talent-tree-grid" class="sc-talent-tree-grid"></div>
+          </div>
+
+          <!-- 右栏：节点详情与激活 -->
+          <aside class="sc-talent-detail-col">
+            <span id="sc-talent-node-tier" class="sc-talent-node-tier">第 1 层 · 入门基础</span>
+            <h3 id="sc-talent-node-name" class="sc-talent-node-name">星体韧性</h3>
+            <p id="sc-talent-node-desc" class="sc-talent-node-desc">最大生命上限 +10%</p>
+            <div id="sc-talent-node-req" class="sc-talent-node-req">前置条件：无</div>
+            <div class="sc-talent-cost-row">
+              <span>激活消耗</span>
+              <strong id="sc-talent-node-cost">20 星辉结晶</strong>
+            </div>
+            <div id="sc-talent-feedback" class="sc-talent-feedback"></div>
+            <button id="sc-btn-talent-activate" class="sc-btn sc-btn-accent sc-talent-act-btn" type="button">激活节点</button>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- 11. 移动端竖屏「建议横屏游玩」优雅引导层（仅 @media portrait & max-width:768px 显示，绝不强锁玩家） -->
+    <div id="sc-portrait-guide" class="sc-portrait-guide" role="dialog" aria-label="横屏体验提示">
+      <div class="sc-portrait-card">
+        <div class="sc-portrait-ico" aria-hidden="true">↻</div>
+        <h3>建议横屏体验《星音回廊》</h3>
+        <p id="sc-portrait-msg">建议使用横屏体验《星音回廊》，战斗视野更开阔。</p>
+        <div class="sc-portrait-actions">
+          <button id="sc-btn-try-landscape" class="sc-btn sc-btn-accent" type="button">尝试横屏全屏</button>
+          <button id="sc-btn-stay-portrait" class="sc-btn sc-btn-dark" type="button">继续竖屏游玩</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
