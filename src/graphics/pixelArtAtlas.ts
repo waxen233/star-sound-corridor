@@ -16,6 +16,7 @@ export interface PixelArtAssets {
   paleEclipseBossSheet: Spritesheet | null
   voidSeraphBossSheet: Spritesheet | null
   weaponsOffensiveSheet: Spritesheet | null
+  weaponsBloodSheet: Spritesheet | null
   heroAttackVfxSheet: Spritesheet | null
   bakedMobs: Record<BakedMobId, [Texture, Texture]>
   shadowTex: Texture
@@ -543,6 +544,7 @@ export async function loadPixelArtAssets(): Promise<PixelArtAssets> {
   let paleEclipseBossSheet: Spritesheet | null = null
   let voidSeraphBossSheet: Spritesheet | null = null
   let weaponsOffensiveSheet: Spritesheet | null = null
+  let weaponsBloodSheet: Spritesheet | null = null
   let heroAttackVfxSheet: Spritesheet | null = null
 
   const loadOptional = async (url: string): Promise<Spritesheet | null> => {
@@ -564,6 +566,7 @@ export async function loadPixelArtAssets(): Promise<PixelArtAssets> {
     paleEclipseBossSheet,
     voidSeraphBossSheet,
     weaponsOffensiveSheet,
+    weaponsBloodSheet,
     heroAttackVfxSheet
   ] = await Promise.all([
     loadOptional('./assets/sprites/heroes_sheet.json'),
@@ -573,6 +576,7 @@ export async function loadPixelArtAssets(): Promise<PixelArtAssets> {
     loadOptional('./assets/sprites/boss_pale_eclipse_sheet.json'),
     loadOptional('./assets/sprites/boss_void_seraph_sheet.json'),
     loadOptional('./assets/sprites/weapons_offensive_sheet.json'),
+    loadOptional('./assets/sprites/weapons_blood_sheet.json'),
     loadOptional('./assets/sprites/hero_attack_vfx_sheet.json')
   ])
 
@@ -584,6 +588,7 @@ export async function loadPixelArtAssets(): Promise<PixelArtAssets> {
     paleEclipseBossSheet,
     voidSeraphBossSheet,
     weaponsOffensiveSheet,
+    weaponsBloodSheet,
     heroAttackVfxSheet,
     bakedMobs: bakeSevenPixelMobs(),
     shadowTex: bakeShadowTexture(),

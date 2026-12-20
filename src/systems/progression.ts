@@ -1,5 +1,6 @@
 import type { CharId } from '../data/characters'
 import { ALL_TALENT_NODES, computeHeroTalentBonuses, getHeroTalentTree, type HeroTalentBonuses } from '../data/talents'
+import { backupCorruptStorage, isPlainRecord } from './storageSafety'
 
 export type GradeStamp = 'A' | 'S' | 'SS' | 'SSS'
 
@@ -20,9 +21,15 @@ export interface ProgressionData {
   unlockedTalents: Record<string, string[]>
   /** 通过角色天赋树全局解锁的武备 ID 列表 */
   unlockedWeapons: string[]
+  /** 幂等发奖账本：key 形如 daily:clear3:YYYY-MM-DD，奖励已落盘才写入 */
+  claimedGrants?: Record<string, { claimedAt: string; amount: number }>
 }
 
-const PROG_KEY = 'star-corridor-v5-progression'
+export const PROG_KEY = 'star-corridor-v5-progression'
+export const DAILY_CLEAR3_GRANT_AMOUNT = 60
+export const GRANT_RETENTION_DAYS = 60
+export function dailyGrantKey(date: string): string { return `daily:clear3:${date}` }
+
 const GRADE_RANK: Record<GradeStamp, number> = { A: 1, S: 2, SS: 3, SSS: 4 }
 
 const ALL_CHAPTER_IDS = [
@@ -68,7 +75,8 @@ function createDefaultProgression(): ProgressionData {
     endlessUnlocked: false,
     starCrystals: 0,
     unlockedTalents: {},
-    unlockedWeapons: []
+    unlockedWeapons: [],
+    claimedGrants: {}
   }
 }
 
@@ -87,10 +95,24 @@ class ProgressionStore {
   }
 
   private load(): ProgressionData {
+    let raw: string | null = null
     try {
-      const raw = localStorage.getItem(PROG_KEY)
+      raw = localStorage.getItem(PROG_KEY)
       if (!raw) return createDefaultProgression()
-      const parsed = JSON.parse(raw) as Partial<ProgressionData>
+      const unknownParsed: unknown = JSON.parse(raw)
+      if (!isPlainRecord(unknownParsed)) {
+        backupCorruptStorage(PROG_KEY, raw, 'progression root is not an object')
+        return createDefaultProgression()
+      }
+      const parsed = unknownParsed as Partial<ProgressionData>
+      if (parsed.unlockedChapters !== undefined && !Array.isArray(parsed.unlockedChapters)) {
+        backupCorruptStorage(PROG_KEY, raw, 'unlockedChapters is not an array')
+        return createDefaultProgression()
+      }
+      if (parsed.unlockedWeapons !== undefined && !Array.isArray(parsed.unlockedWeapons)) {
+        backupCorruptStorage(PROG_KEY, raw, 'unlockedWeapons is not an array')
+        return createDefaultProgression()
+      }
       const def = createDefaultProgression()
       const unlockedTalents: Record<string, string[]> = {}
       if (parsed.unlockedTalents && typeof parsed.unlockedTalents === 'object') {
@@ -105,16 +127,27 @@ class ProgressionStore {
           syncedWeapons.add(node.unlockWeaponId)
         }
       }
+      const claimedGrants: Record<string, { claimedAt: string; amount: number }> = {}
+      if (isPlainRecord(parsed.claimedGrants)) {
+        for (const [key, entry] of Object.entries(parsed.claimedGrants)) {
+          if (!isPlainRecord(entry)) continue
+          const amount = Number(entry.amount)
+          if (typeof entry.claimedAt !== 'string' || !Number.isFinite(amount) || amount < 0) continue
+          claimedGrants[key] = { claimedAt: entry.claimedAt, amount: Math.floor(amount) }
+        }
+      }
       return {
-        unlockedChapters: Array.from(new Set([...def.unlockedChapters, ...(parsed.unlockedChapters || [])])),
-        unlockedHeroes: Array.from(new Set([...def.unlockedHeroes, ...(parsed.unlockedHeroes || [])])) as CharId[],
-        chapterRecords: parsed.chapterRecords || {},
+        unlockedChapters: Array.from(new Set([...def.unlockedChapters, ...(Array.isArray(parsed.unlockedChapters) ? (parsed.unlockedChapters as unknown[]).filter((id): id is string => typeof id === 'string') : [])])),
+        unlockedHeroes: Array.from(new Set([...def.unlockedHeroes, ...(Array.isArray(parsed.unlockedHeroes) ? (parsed.unlockedHeroes as unknown[]).filter((id): id is string => typeof id === 'string') : [])])) as CharId[],
+        chapterRecords: isPlainRecord(parsed.chapterRecords) ? parsed.chapterRecords : {},
         endlessUnlocked: Boolean(parsed.endlessUnlocked),
         starCrystals: Math.max(0, Math.floor(Number(parsed.starCrystals) || 0)),
         unlockedTalents,
-        unlockedWeapons: Array.from(syncedWeapons)
+        unlockedWeapons: Array.from(syncedWeapons),
+        claimedGrants
       }
     } catch {
+      if (raw) backupCorruptStorage(PROG_KEY, raw, 'progression JSON parse failed')
       return createDefaultProgression()
     }
   }
@@ -156,6 +189,44 @@ class ProgressionStore {
   /** 仅返回已持久化的正式星辉结晶余额 */
   getPersistedStarCrystals(): number {
     return this.data.starCrystals
+  }
+
+  /** 在跨标签存储锁内重新读盘，合并其他标签刚写入的正式进度；不动会话调试字段。 */
+  reloadFromStorage(): void {
+    this.data = this.load()
+  }
+
+  getClaimedGrants(): Record<string, { claimedAt: string; amount: number }> {
+    return { ...(this.data.claimedGrants || {}) }
+  }
+
+  hasClaimedGrant(key: string): boolean {
+    return Boolean(this.data.claimedGrants && Object.prototype.hasOwnProperty.call(this.data.claimedGrants, key))
+  }
+
+  private pruneClaimedGrants(now = new Date()): void {
+    if (!this.data.claimedGrants) { this.data.claimedGrants = {}; return }
+    const cutoff = now.getTime() - GRANT_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    for (const [key, entry] of Object.entries(this.data.claimedGrants)) {
+      const at = Date.parse(entry.claimedAt)
+      if (Number.isFinite(at) && at < cutoff) delete this.data.claimedGrants[key]
+    }
+  }
+
+  /**
+   * 幂等发每日过关奖励：账本键已存在时绝不加钱；成功先写余额+账本并落盘，再返回 true。
+   * 调用方必须已在存储锁内并先 reloadFromStorage()，避免两个标签各读旧余额覆盖。
+   */
+  claimDailyClearGrant(date: string, amount = DAILY_CLEAR3_GRANT_AMOUNT): boolean {
+    const key = dailyGrantKey(date)
+    if (!this.data.claimedGrants) this.data.claimedGrants = {}
+    if (Object.prototype.hasOwnProperty.call(this.data.claimedGrants, key)) return false
+    const clean = Math.max(0, Math.floor(amount))
+    this.pruneClaimedGrants()
+    this.data.claimedGrants[key] = { claimedAt: new Date().toISOString(), amount: clean }
+    this.data.starCrystals += clean
+    this.save()
+    return true
   }
 
   /** 局内拾取或结算发放星辉结晶：isDebugRun 为 true 时严格拒绝入账，杜绝污染正式进度 */

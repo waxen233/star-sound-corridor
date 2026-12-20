@@ -500,8 +500,8 @@ export class DebugConsole {
     s1.appendChild(bGrid)
     this.bodyEl.appendChild(s1)
 
-    // 12 件武装矩阵（0~8 级实时增减，含 4 件手绘进攻武备）
-    const s2 = this.createSection('12 件遗器武装矩阵（0~8 级，Lv.4 觉醒 / Lv.8 超武）')
+    // 14 件武装矩阵（0~8 级实时增减，含手绘进攻武备与血牛流武装）
+    const s2 = this.createSection('14 件遗器武装矩阵（0~8 级，Lv.4 觉醒 / Lv.8 超武）')
     const wTop = document.createElement('div')
     wTop.className = 'dbg-btn-grid cols-2'
     wTop.append(

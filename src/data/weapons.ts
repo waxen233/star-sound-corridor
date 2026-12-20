@@ -4,8 +4,8 @@ import { WEAPON_UNLOCK_MAP } from './talents'
 
 export type SynergyTag = 'starblade' | 'pulse' | 'void' | 'rift' | 'aegis'
 export type WeaponRarity = 'rare' | 'epic' | 'legendary'
-export type WeaponCategory = '环绕近防' | '地面领域' | '连锁弹射' | '定点轰炸' | '手绘进攻'
-export type OffensiveSpriteKey = 'astral_orb' | 'thrown_blade' | 'prism_ricochet' | 'orbit_swords'
+export type WeaponCategory = '环绕近防' | '地面领域' | '连锁弹射' | '定点轰炸' | '手绘进攻' | '血槽武备'
+export type OffensiveSpriteKey = 'astral_orb' | 'thrown_blade' | 'prism_ricochet' | 'orbit_swords' | 'vital_thorns' | 'crimson_core'
 
 /** 模块 3 天赋树正式接管武备分池：false 表示 6 件高阶/进攻武备需经对应角色第 2 层天赋解锁 */
 export const ALL_WEAPONS_OPEN_FOR_PLAYTEST = false
@@ -374,6 +374,50 @@ export const WEAPONS: WeaponDef[] = [
       '增至 5 柄浮游星刃频繁出击',
       '【Lv.8 终极超武·苍翠星翼】击杀刷新瞬发穿刺并留翡翠流光轨迹！'
     ]
+  },
+  {
+    id: 'vital_thorns',
+    name: '血晶荆棘环',
+    category: '血槽武备',
+    rarity: 'epic',
+    tags: ['aegis', 'pulse'],
+    colorHex: '#E11D48',
+    colorNum: 0xe11d48,
+    spriteKey: 'vital_thorns',
+    unlockedByDefault: true,
+    desc: '环绕主角的暗红晶棘环，伤害直接附加当前最大生命；受击时向周围爆射血晶刺。',
+    lvDesc: [
+      '血晶荆棘绕身切割，伤害附加最大生命×5.5%',
+      '棘环体积与生命系数提升',
+      '荆棘数量与击退继续提升',
+      '【Lv.4 中阶觉醒】荆棘环扩大并附带更强击退',
+      '生命附加系数与切割频率提升',
+      '荆棘晶簇增多，血晶刺覆盖更广',
+      '反伤倍率与范围继续提升',
+      '【Lv.8 终极超武·猩红荆棘冠】受击或格挡触发全向血晶针刺超新星！'
+    ]
+  },
+  {
+    id: 'crimson_core',
+    name: '赤星生命核',
+    category: '血槽武备',
+    rarity: 'epic',
+    tags: ['pulse', 'aegis'],
+    colorHex: '#F43F5E',
+    colorNum: 0xf43f5e,
+    spriteKey: 'crimson_core',
+    unlockedByDefault: true,
+    desc: '周期砸下重型生命冲击波，最大生命越高伤害与范围越大；累计承伤触发赤星核爆。',
+    lvDesc: [
+      '释放 1 重赤色生命震波，威力随最大生命增长',
+      '冲击波伤害与范围提升',
+      '触发间隔缩短，范围继续提升',
+      '【Lv.4 中阶觉醒】附带第二重延迟生命震波',
+      '最大生命伤害系数提高',
+      '冲击波扩大并附加更强击退',
+      '触发频率与核爆充能效率提升',
+      '【Lv.8 终极超武·赤星核爆】每累计承受/格挡伤害自动触发巨型赤金核爆！'
+    ]
   }
 ]
 
@@ -381,8 +425,11 @@ export function findWeapon(id: string): WeaponDef | undefined {
   return WEAPONS.find((w) => w.id === id)
 }
 
-export function isWeaponAvailableForRun(w: WeaponDef): boolean {
-  return ALL_WEAPONS_OPEN_FOR_PLAYTEST || progression.isWeaponUnlocked(w.id, w.unlockedByDefault)
+export const RESTRICTED_BLOOD_WEAPON_IDS = ['vital_thorns', 'crimson_core'] as const
+export function isWeaponAvailableForRun(w: WeaponDef, ignoreProgressionUnlock = false): boolean {
+  // 血槽武备是每日「血牛试炼」等规则的开局专属赠礼，永不由常规三选一/商店货架随机刷出。
+  if ((RESTRICTED_BLOOD_WEAPON_IDS as readonly string[]).includes(w.id)) return false
+  return ignoreProgressionUnlock || ALL_WEAPONS_OPEN_FOR_PLAYTEST || progression.isWeaponUnlocked(w.id, w.unlockedByDefault)
 }
 
 export function getWeaponUnlockHint(weaponId: string): string {

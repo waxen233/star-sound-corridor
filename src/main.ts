@@ -5,7 +5,7 @@ import { STAGES_REGISTRY, getStageMeta, isChapterPlayableNow, type ChapterId } f
 import { progression } from './systems/progression'
 import { SYNERGIES, WEAPONS, findWeapon, getWeaponUnlockHint, isWeaponAvailableForRun } from './data/weapons'
 import { getHeroTalentTree, type TalentNodeDef } from './data/talents'
-import { ALL_BOONS, TIER_LABEL, findBoon } from './data/items'
+import { ALL_BOONS, PACT_CARDS, TIER_LABEL, findBoon } from './data/items'
 import { ENEMY_STATS } from './data/stages'
 import { LIMITS, STORAGE_KEYS } from './data/config'
 import { getSvgIcon } from './systems/icons'
@@ -33,6 +33,19 @@ import {
   markLocalScoreUploaded,
   MAX_LOCAL_SCORES
 } from './systems/localScores'
+import { beginDailySession, settleDailyRun } from './systems/dailySessionCoordinator'
+import { loadDailyCheckpoint } from './systems/dailyResume'
+import {
+  beginDailyAttempt,
+  claimDailyReward,
+  formatDailyDate,
+  generateDailyChallenge,
+  getDailyDayState,
+  msUntilDailyReset,
+  recordDailyAttempt,
+  type DailyChallengeConfig,
+  type DailyRunRecord
+} from './systems/dailyChallenge'
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T
 
@@ -87,6 +100,9 @@ async function bootstrap(): Promise<void> {
   let pickedDraftIndex: number | null = null
   let currentDraftOptions: DraftOption[] = []
   let currentReport: GameOverReport | null = null
+  let currentDaily: DailyChallengeConfig | null = null
+  let currentDailyRewardNotice = ''
+  let dailyClockTimer: number | null = null
   let currentLocalScoreId: string | null = null
   let bannerTimer: number | null = null
   let cutInTimer: number | null = null
@@ -178,6 +194,12 @@ async function bootstrap(): Promise<void> {
       $('sc-hud-tr').hidden = !showHud
       $('sc-action-orbs').hidden = st !== 'playing'
       $('sc-joy-zone').hidden = st !== 'playing'
+      if (st === 'paused' && !pauseOpenedFromLobby) {
+        $('sc-pause-seed').textContent = game.runSeed
+        $('sc-pause-seed-row').hidden = false
+      } else {
+        $('sc-pause-seed-row').hidden = true
+      }
 
       if (st === 'title') {
         pauseOpenedFromLobby = false
@@ -185,6 +207,8 @@ async function bootstrap(): Promise<void> {
         refreshResumeButton()
         lobbyPreview.start(stagePreviewCanvas, heroPreviewCanvas)
       } else {
+        $('sc-daily-modal').hidden = true
+        if (dailyClockTimer !== null) { window.clearInterval(dailyClockTimer); dailyClockTimer = null }
         lobbyPreview.stop()
       }
     },
@@ -228,7 +252,20 @@ async function bootstrap(): Promise<void> {
     onGameOver(report) {
       currentReport = report
       currentLocalScoreId = null
-      if (!report.isDebugRun) {
+      currentDailyRewardNotice = ''
+      if (report.daily) {
+        // 生产结算统一交给零 DOM 协调层；调试作废、首战锁定、幂等发奖都在锁内完成。
+        void settleDailyRun(report).then((settled) => {
+          if (settled.rewardGranted) {
+            currentDailyRewardNotice = `每日星辉补给 +${settled.rewardAmount} 已领取`
+            syncDailyNavDot()
+          } else if (settled.recorded) {
+            syncDailyNavDot()
+          }
+          if (currentReport === report) renderConcertTicketReport(report)
+        })
+      }
+      if (!report.isDebugRun && !report.daily) {
         currentLocalScoreId =
           addLocalScore({
             char: report.charId,
@@ -278,7 +315,7 @@ async function bootstrap(): Promise<void> {
       if (cutInTimer !== null) window.clearTimeout(cutInTimer)
       cutInTimer = window.setTimeout(() => {
         box.hidden = true
-      }, 680)
+      }, 1680)
     },
     onSpeechBubble(text, colorHex) {
       const bub = $('sc-speech-bubble')
@@ -338,8 +375,11 @@ async function bootstrap(): Promise<void> {
       const progBadge = !unlocked
         ? '锁'
         : rec.cleared
-          ? `${rec.bestGrade || '15/15'}`
+          ? '15/15'
           : `${rec.bestStage}/15`
+      const sealHtml = unlocked && rec.cleared && rec.bestGrade
+        ? `<span class="sc-chapter-seal${rec.bestGrade === 'SSS' || rec.bestGrade === 'SS' ? ' is-gold' : ''}" aria-label="通关评级 ${rec.bestGrade}">${rec.bestGrade}</span>`
+        : ''
       btn.innerHTML = `
         <img class="sc-stage-thumb-bg" src="${st.posterUrl}" alt="" loading="lazy" />
         <div class="sc-stage-thumb-shade" aria-hidden="true"></div>
@@ -347,6 +387,7 @@ async function bootstrap(): Promise<void> {
           <span class="sc-st-num">第${st.index}章 · ${st.crystalMul.toFixed(1)}×</span>
           <span class="sc-st-prog">${progBadge}</span>
         </div>
+        ${sealHtml}
         <span class="sc-st-name">${st.name}</span>
       `
       btn.addEventListener('click', () => {
@@ -457,10 +498,18 @@ async function bootstrap(): Promise<void> {
         : '踏入星域'
 
     lobbyPreview.setSelection(hero, stage, false)
+    syncDailyNavDot()
   }
 
   function refreshResumeButton(): void {
     const btn = $<HTMLButtonElement>('sc-btn-resume-save')
+    const dailyCp = loadDailyCheckpoint()
+    if (dailyCp && dailyCp.date === formatDailyDate()) {
+      const cfg = generateDailyChallenge(dailyCp.date)
+      btn.hidden = false
+      btn.textContent = `继续今日挑战（${cfg.chapterName} · ${cfg.charName} · ${dailyCp.attemptKind === 'official' ? '首战' : '复盘'}）`
+      return
+    }
     const save = game.getSavedRun()
     if (!save) {
       btn.hidden = true
@@ -470,6 +519,94 @@ async function bootstrap(): Promise<void> {
     const stName = getStageMeta(save.chapterId || 'stage_01_starlight_corridor').name
     btn.hidden = false
     btn.textContent = `继续上次探索（${stName} · 第 ${save.stageNum} 关 · ${chName}）`
+  }
+
+  // ============ 每日星音挑战：今日简报 / 首战锁定 / 倒计时 ============
+  const PACK_LABELS: Record<string, string> = {
+    terrain: '地形杀',
+    gambler: '赌狗命运',
+    combo: '连击叠浪',
+    blood: '血牛重装'
+  }
+
+  function formatCountdown(ms: number): string {
+    const total = Math.max(0, Math.floor(ms / 1000))
+    const h = Math.floor(total / 3600)
+    const m = Math.floor((total % 3600) / 60)
+    const s = total % 60
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  }
+
+  function syncDailyNavDot(): void {
+    const date = formatDailyDate()
+    const cfg = generateDailyChallenge(date)
+    const day = getDailyDayState(date, cfg.seed)
+    $('sc-daily-dot').classList.toggle('is-done', Boolean(day.firstRecord))
+  }
+
+  function renderDailyModal(): void {
+    const date = formatDailyDate()
+    const cfg = generateDailyChallenge(date)
+    currentDaily = cfg
+    const day = getDailyDayState(date, cfg.seed)
+    $('sc-daily-seed').textContent = cfg.seed
+    $('sc-daily-date').textContent = `${date} · 东八区 00:00 刷新`
+    $('sc-daily-chapter').textContent = `第 ${cfg.chapterIndex} 章 · ${cfg.chapterName}`
+    $<HTMLImageElement>('sc-daily-poster').src = getStageMeta(cfg.chapterId).posterUrl
+    $('sc-daily-hero').textContent = cfg.charName
+    lobbyPreview.drawPixelHeadPortrait($<HTMLCanvasElement>('sc-daily-hero-canvas'), cfg.charId)
+    $('sc-daily-rule-name').textContent = `今日法则 · ${cfg.rule.name}`
+    $('sc-daily-rule-title').textContent = `${cfg.rule.name} · ${cfg.rule.tagline}`
+    $('sc-daily-rule-desc').textContent = `${cfg.rule.description} ${cfg.rule.risk}；奖励：${cfg.rule.reward}。`
+    $('sc-daily-packs').innerHTML = cfg.themePacks.map((p) => `<span class="sc-daily-chip">${PACK_LABELS[p] || p}</span>`).join('')
+    $('sc-daily-synergies').innerHTML = cfg.featuredSynergies
+      .map((id) => `<span class="sc-daily-chip is-syn">${escapeHtml(SYNERGIES[id]?.name || id)}</span>`)
+      .join('')
+    const reward = $('sc-daily-reward')
+    reward.classList.toggle('is-claimed', day.rewardClaimed)
+    reward.textContent = day.rewardClaimed
+      ? '每日星辉补给 +60 · 今日已领取'
+      : day.firstRecord
+        ? (day.firstRecord.stageNum >= 3 ? '每日星辉补给 +60 · 达标待结算领取（再来一局撑过第3关即发放）' : '每日星辉补给 +60 · 首战未撑过第3关，复盘达标仍可领取')
+        : '每日星辉补给 +60 · 今日尚未领取（首战或复盘撑过第3关即发）'
+    const rows: Array<{ label: string; rec: DailyRunRecord }> = []
+    if (day.firstRecord) rows.push({ label: '首战', rec: day.firstRecord })
+    if (day.practiceBest) rows.push({ label: '练习', rec: day.practiceBest })
+    $('sc-daily-board-title').textContent = '今日首战榜（本机） / 零练度差'
+    $('sc-daily-top5').innerHTML = rows.length > 0
+      ? rows.sort((a, b) => b.rec.score - a.rec.score).map(({ label, rec }) =>
+          `<div class="sc-daily-top-row"><span>${label}</span><span>${escapeHtml(rec.charName)} · ${escapeHtml(rec.grade)}</span><span>第 ${rec.stageNum} 关</span><em>${rec.score}</em></div>`
+        ).join('')
+      : '<span class="sc-daily-empty">今日本机暂无战绩，快来留下第一张考卷。</span>'
+    $('sc-daily-status').textContent = day.firstStarted
+      ? `今日首战已锁定${day.firstRecord ? ` · ${day.firstRecord.grade} · 第 ${day.firstRecord.stageNum} 关 · ${day.firstRecord.score} 分` : ''} · 后续重开为复盘练习`
+      : '今日首战尚未开始 · 同种子 · 零练度差 · 全武装开放 · 首战成绩锁定计入今日榜'
+    $<HTMLButtonElement>('sc-btn-start-daily').textContent = day.firstStarted ? '复盘今日种子' : '开启今日首战'
+    syncDailyNavDot()
+  }
+
+  function tickDailyClock(): void {
+    const clock = $('sc-daily-countdown')
+    if (clock) clock.textContent = `距离刷新 ${formatCountdown(msUntilDailyReset())}`
+    if (!$('sc-daily-modal').hidden) {
+      const shown = $('sc-daily-date').textContent.slice(0, 10)
+      if (shown !== formatDailyDate()) renderDailyModal()
+    }
+  }
+
+  function openDailyModal(): void {
+    game.audio.unlock()
+    game.audio.vinylSlide()
+    renderDailyModal()
+    tickDailyClock()
+    $('sc-daily-modal').hidden = false
+    if (dailyClockTimer !== null) window.clearInterval(dailyClockTimer)
+    dailyClockTimer = window.setInterval(tickDailyClock, 500)
+  }
+
+  function closeDailyModal(): void {
+    $('sc-daily-modal').hidden = true
+    if (dailyClockTimer !== null) { window.clearInterval(dailyClockTimer); dailyClockTimer = null }
   }
 
   function syncMuteIcon(): void {
@@ -803,7 +940,10 @@ async function bootstrap(): Promise<void> {
 
   function renderConcertTicketReport(rep: GameOverReport): void {
     $('sc-rep-kicker').textContent = `星音回廊 · ${rep.chapterName} · 异界探索战报`
-    $('sc-rep-title').textContent = rep.isNewBest ? '新纪录达成！' : rep.stageNum >= 15 ? '平安归来 · 探索战报' : '异界探索战报'
+    $('sc-rep-title').textContent = rep.daily ? '每日星音挑战 · 探索战报' : rep.isNewBest ? '新纪录达成！' : rep.stageNum >= 15 ? '平安归来 · 探索战报' : '异界探索战报'
+    const dailyBadge = $('sc-rep-daily-badge')
+    dailyBadge.hidden = !rep.daily
+    if (rep.daily) dailyBadge.textContent = `每日挑战 · ${rep.daily.date.slice(5).replace('-', '/')}`
     const stamp = $('sc-rep-stamp')
     stamp.textContent = rep.grade
     stamp.className = `sc-grade-stamp${rep.grade === 'SSS' || rep.grade === 'SS' ? ' is-gold' : ''}`
@@ -811,10 +951,15 @@ async function bootstrap(): Promise<void> {
     $('sc-rep-stage').textContent = `第 ${rep.stageNum} 关`
     $('sc-rep-score').textContent = String(rep.score)
     $('sc-rep-kills').textContent = String(rep.kills)
-    $('sc-rep-crystals').textContent = rep.isDebugRun ? '0 (调试隔离)' : `+${rep.crystalsEarned}（共 ${rep.crystalsTotal}）`
+    $('sc-rep-crystals').textContent = rep.daily
+      ? (currentDailyRewardNotice || (getDailyDayState(rep.daily.date, rep.daily.seed).rewardClaimed ? '每日补给已领取' : '未达成补给条件'))
+      : rep.isDebugRun ? '0 (调试隔离)' : `+${rep.crystalsEarned}（共 ${rep.crystalsTotal}）`
     const sec = Math.floor(rep.runElapsed)
     $('sc-rep-time').textContent = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`
     $('sc-rep-serial').textContent = rep.serial
+    const repSeed = $('sc-rep-seed')
+    repSeed.textContent = `本局种子 ${rep.runSeed}`
+    repSeed.classList.toggle('is-daily', Boolean(rep.daily))
     $('sc-rep-char-stub').textContent = rep.charName
     $('sc-rep-highlight').textContent = rep.highlightLine
 
@@ -839,14 +984,27 @@ async function bootstrap(): Promise<void> {
     }
     const uploadBtn = $<HTMLButtonElement>('sc-btn-upload')
     const uploadMsg = $('sc-upload-msg')
+    const uploadForm = $('sc-upload-form')
     uploadMsg.classList.remove('is-ok', 'is-note')
-    if (rep.isDebugRun) {
+    if (rep.daily) {
+      uploadForm.style.display = 'none'
+      uploadBtn.disabled = true
+      nameInput.disabled = true
+      uploadMsg.textContent = rep.isDebugRun
+        ? '调试模式不记录每日正式成绩'
+        : rep.daily.attemptKind === 'official'
+          ? '首战成绩已写入今日本地档案'
+          : '复盘练习已记录，不覆盖首战成绩'
+      uploadMsg.classList.add('is-note')
+    } else if (rep.isDebugRun) {
+      uploadForm.style.display = ''
       uploadBtn.disabled = true
       uploadBtn.textContent = '调试局不可上传'
       nameInput.disabled = true
       uploadMsg.textContent = '调试对局（不上传榜单）'
       uploadMsg.classList.add('is-note')
     } else {
+      uploadForm.style.display = ''
       uploadBtn.disabled = false
       uploadBtn.textContent = '上传成绩'
       nameInput.disabled = false
@@ -857,6 +1015,7 @@ async function bootstrap(): Promise<void> {
         uploadMsg.textContent = '本地战绩写入失败，请检查浏览器存储权限'
       }
     }
+    $('sc-btn-copy-report').hidden = !rep.daily
     void fetchRankPreview()
   }
 
@@ -876,6 +1035,16 @@ async function bootstrap(): Promise<void> {
   async function fetchRankPreview(): Promise<void> {
     const box = $('sc-rep-rank-list')
     const title = $('sc-rep-rank-title')
+    if (currentReport?.daily) {
+      title.textContent = '今日首战榜（本机）'
+      const day = getDailyDayState(currentReport.daily.date, currentReport.daily.seed)
+      const first = day.firstRecord
+      box.innerHTML = first
+        ? `<div class="sc-rank-row"><span>首战</span><span>${escapeHtml(first.charName)}</span><span>第 ${first.stageNum} 关</span><span>${first.score}</span></div>
+           <div class="sc-local-offline-note">全服日榜暂未拆分接入时，首战成绩仅保存在本机；可复制战绩分享给同好。</div>`
+        : '<div class="sc-rank-row"><span>--</span><span>本机暂无今日首战记录</span><span></span><span></span></div>'
+      return
+    }
     title.textContent = '星音排行榜 前 5 名'
     box.innerHTML = '<div class="sc-rank-row"><span>--</span><span>加载星音榜...</span><span></span><span></span></div>'
     const list = await fetchLeaderboard()
@@ -1167,7 +1336,16 @@ async function bootstrap(): Promise<void> {
     $('sc-talent-feedback').textContent = talentFeedback
   }
 
+  let buildInspectResume = false
+  function closeBuildModal(): void {
+    $('sc-build-modal').hidden = true
+    game.resumeFromInspect(buildInspectResume)
+    buildInspectResume = false
+  }
+
   function openBuildModal(): void {
+    // 打开即冻结战斗，关闭后继续；若本来已暂停则保持暂停
+    buildInspectResume = buildInspectResume || game.suspendForInspect()
     const syns = game.getActiveSynergies()
     const ems = game.getActiveEmergences()
     const synHtml = syns
@@ -1209,6 +1387,22 @@ async function bootstrap(): Promise<void> {
             })
             .join('')
 
+    const boonEntries = Object.entries(game.boons).filter(([, lv]) => lv > 0)
+    $('sc-build-boons').innerHTML = boonEntries.length === 0
+      ? '<div class="sc-build-empty">尚未获得祝福</div>'
+      : boonEntries.map(([id, lv]) => {
+          const b = findBoon(id)
+          if (!b) return ''
+          return `<div class="sc-build-boon-row"><strong>${b.name} <span style="color:#fbbf24">Lv.${lv}</span></strong><div style="margin-top:4px;color:#d4d4d8;line-height:1.45">${b.desc}</div></div>`
+        }).join('')
+
+    const pactHtml = Array.from(game.pacts).map((pid) => {
+      const p = PACT_CARDS.find((card) => card.id === pid)
+      if (!p) return ''
+      return `<div class="sc-build-pact-row"><strong style="color:#fb7185">${p.name}</strong><div style="margin-top:4px;color:#fde68a;line-height:1.45">${p.desc}</div></div>`
+    }).join('')
+    $('sc-build-pacts').innerHTML = pactHtml || '<div class="sc-build-empty">未签订代价契约</div>'
+
     $('sc-build-modal').hidden = false
   }
 
@@ -1238,7 +1432,25 @@ async function bootstrap(): Promise<void> {
     game.startNewRun(hero.id, 'normal', 1, stage.id)
   })
 
+  $('sc-btn-daily-title').addEventListener('click', () => openDailyModal())
+  $('sc-btn-close-daily').addEventListener('click', () => closeDailyModal())
+  $('sc-daily-modal').addEventListener('click', (e) => { if (e.target === $('sc-daily-modal')) closeDailyModal() })
+  $('sc-btn-start-daily').addEventListener('click', () => {
+    const cfg = currentDaily || generateDailyChallenge(formatDailyDate())
+    void (async () => {
+      // 调试预览绝不消耗/锁定玩家今日正式首战资格；正式开局走存储锁。
+      const debugEnabled = debugState.enabled
+      const kind = await beginDailySession(cfg, { debugEnabled })
+      currentDaily = cfg
+      closeDailyModal()
+      game.startDailyChallenge(cfg, kind)
+      if (debugEnabled) debugState.markDebugRun()
+    })()
+  })
+
   $('sc-btn-resume-save').addEventListener('click', () => {
+    const dailyCp = loadDailyCheckpoint()
+    if (dailyCp && dailyCp.date === formatDailyDate() && game.resumeDailyCheckpoint()) return
     if (!game.resumeSavedRun()) refreshResumeButton()
   })
 
@@ -1316,6 +1528,7 @@ async function bootstrap(): Promise<void> {
   $('sc-btn-close-codex').addEventListener('click', () => { $('sc-codex-modal').hidden = true })
   $('sc-btn-sound-title').addEventListener('click', () => {
     pauseOpenedFromLobby = true
+    $('sc-pause-seed-row').hidden = true
     $('sc-pause-title').textContent = '声音设置'
     $('sc-btn-resume').textContent = '关闭'
     $('sc-btn-quit').hidden = true
@@ -1323,7 +1536,7 @@ async function bootstrap(): Promise<void> {
   })
 
   $('sc-btn-build').addEventListener('click', () => openBuildModal())
-  $('sc-btn-close-build').addEventListener('click', () => { $('sc-build-modal').hidden = true })
+  $('sc-btn-close-build').addEventListener('click', () => closeBuildModal())
 
   $('sc-btn-mute').addEventListener('click', () => {
     game.audio.unlock()
@@ -1368,11 +1581,53 @@ async function bootstrap(): Promise<void> {
   $('sc-btn-finish-run').addEventListener('click', () => game.finishRunFromMilestone())
 
   $('sc-btn-retry').addEventListener('click', () => {
+    if (currentReport?.daily) {
+      const date = currentReport.daily.date
+      const cfg = currentDaily && currentDaily.date === date ? currentDaily : generateDailyChallenge(date)
+      const debugEnabled = debugState.enabled
+      void beginDailySession(cfg, { debugEnabled }).then((kind) => {
+        game.startDailyChallenge(cfg, kind)
+        if (debugEnabled) debugState.markDebugRun()
+      })
+      return
+    }
     const hero = getHeroMeta(selectedHeroId)
     const stage = getStageMeta(selectedStageId)
     game.startNewRun(isHeroPlayableNow(hero.id) ? hero.id : 'anon', 'normal', 1, isChapterPlayableNow(stage.id) ? stage.id : 'stage_01_starlight_corridor')
   })
   $('sc-btn-report-home').addEventListener('click', () => game.returnToTitle())
+  $('sc-btn-copy-report').addEventListener('click', async () => {
+    const rep = currentReport
+    if (!rep?.daily) return
+    const relics = rep.relics.map((r) => `${findWeapon(r.id)?.name || r.id} Lv.${r.lv}`).join(' / ') || '无'
+    const text = [
+      `【星音回廊 · 每日星音挑战 ${rep.daily.date}】`,
+      `种子：${rep.daily.seed}｜行者：${rep.charName}｜难度：${rep.chapterName}`,
+      `今日法则：${rep.daily.ruleName}｜首战成绩：第 ${rep.stageNum} 关${rep.stageNum >= 15 ? '（通关）' : ''} · ${rep.grade} · ${rep.score} 分`,
+      `核心构筑：${relics}`,
+      `触发涌现：${(rep.emergences || []).join(' / ') || '暂无'}`,
+      '来挑战同一副牌：https://starcorridor.waxen233.top/'
+    ].join('\n')
+    let ok = true
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        ok = document.execCommand('copy')
+        ta.remove()
+      } catch { ok = false }
+    }
+    const msg = $('sc-upload-msg')
+    msg.textContent = ok ? '今日战绩已复制，快去向同好下战书吧！' : '复制失败，请稍后重试'
+    msg.classList.toggle('is-ok', ok)
+    msg.classList.remove('is-note')
+  })
 
   $('sc-btn-dash').addEventListener('pointerdown', (e) => { e.preventDefault(); game.triggerDash() })
   $('sc-btn-ult').addEventListener('pointerdown', (e) => { e.preventDefault(); game.triggerUlt() })
@@ -1416,6 +1671,31 @@ async function bootstrap(): Promise<void> {
     game.audio.setSfxVol(v / 100)
   })
 
+  // 屏幕震动独立开关（默认开启；关闭后连受击与大招也完全静止）
+  const SHAKE_PREF_KEY = 'star_corridor_screen_shake_enabled_v1'
+  const shakeBtn = $('sc-btn-shake-toggle')
+  const syncShakeToggle = () => {
+    const on = game.screenShakeEnabled
+    shakeBtn.textContent = `屏幕震动：${on ? '开' : '关'}`
+    shakeBtn.classList.toggle('is-muted', !on)
+    shakeBtn.setAttribute('aria-pressed', String(on))
+    try {
+      localStorage.setItem(SHAKE_PREF_KEY, on ? '1' : '0')
+    } catch {
+      // 隐私模式下仅本次会话生效
+    }
+  }
+  try {
+    game.setScreenShakeEnabled(localStorage.getItem(SHAKE_PREF_KEY) !== '0')
+  } catch {
+    game.setScreenShakeEnabled(true)
+  }
+  syncShakeToggle()
+  shakeBtn.addEventListener('click', () => {
+    game.setScreenShakeEnabled(!game.screenShakeEnabled)
+    syncShakeToggle()
+  })
+
   // 移动端竖屏「建议横屏游玩」引导交互（绝不强锁玩家）
   const portraitGuide = $('sc-portrait-guide')
   $('sc-btn-stay-portrait').addEventListener('click', () => {
@@ -1439,7 +1719,7 @@ async function bootstrap(): Promise<void> {
   // 一键上传成绩到星音榜（调试对局强力拦截）
   $('sc-upload-form').addEventListener('submit', async (e) => {
     e.preventDefault()
-    if (!currentReport || currentReport.isDebugRun) return
+    if (!currentReport || currentReport.isDebugRun || currentReport.daily) return
     const name = $<HTMLInputElement>('sc-player-name').value.trim() || '星音乐手'
     try {
       localStorage.setItem(STORAGE_KEYS.NAME, name)
@@ -1521,9 +1801,10 @@ async function bootstrap(): Promise<void> {
     } else if (e.code === 'KeyQ' || e.code === 'KeyE') {
       if (game.state === 'playing') game.triggerUlt()
     } else if (e.code === 'Escape') {
-      if (!$('sc-talent-modal').hidden) $('sc-talent-modal').hidden = true
+      if (!$('sc-daily-modal').hidden) closeDailyModal()
+      else if (!$('sc-talent-modal').hidden) $('sc-talent-modal').hidden = true
       else if (!$('sc-codex-modal').hidden) $('sc-codex-modal').hidden = true
-      else if (!$('sc-build-modal').hidden) $('sc-build-modal').hidden = true
+      else if (!$('sc-build-modal').hidden) closeBuildModal()
       else if (!$('sc-rank-modal').hidden) $('sc-rank-modal').hidden = true
       else if (!$('sc-local-modal').hidden) $('sc-local-modal').hidden = true
       else if (pauseOpenedFromLobby) {
@@ -1602,8 +1883,12 @@ async function bootstrap(): Promise<void> {
     }
   })
 
+  // 本地调试预览：进入带 ?debug=1 的页面即临时解锁全章节/角色/武备，方便逐章验收（不写回正式存档）
+  if (debugState.enabled) progression.unlockAllForDebug()
+
   // 初始化大厅与 PixiJS v8 主循环
   renderLobby()
+  syncDailyNavDot()
   refreshResumeButton()
   syncMuteIcon()
   lobbyPreview.start(stagePreviewCanvas, heroPreviewCanvas)

@@ -7,7 +7,10 @@
     "dev": "vite --port 5173 --host",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4173",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "audit:seeds": "node scripts/auditSeedPools.mjs",
+    "audit:engine": "node scripts/auditEngine.mjs",
+    "audit:daily": "node scripts/auditDailyResume.mjs"
   },
   "dependencies": {
     "pixi.js": "^8.9.2"

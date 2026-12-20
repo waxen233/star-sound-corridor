@@ -1,0 +1,25 @@
+{
+  "package": "star_corridor_v3_blood_polish_pack.zip",
+  "files": [
+    {
+      "path": "AGENTS_V3_BLOOD_AND_POLISH_SPEC.md",
+      "bytes": 8824,
+      "md5": "d7bf3a75b47f"
+    },
+    {
+      "path": "README_V3_BLOOD_POLISH.md",
+      "bytes": 534,
+      "md5": "dcc4c966e6b8"
+    },
+    {
+      "path": "public/assets/sprites/weapons_blood_sheet.json",
+      "bytes": 3932,
+      "md5": "9c93534a1bc6"
+    },
+    {
+      "path": "public/assets/sprites/weapons_blood_sheet.png",
+      "bytes": 695650,
+      "md5": "82ab1923fc10"
+    }
+  ]
+}

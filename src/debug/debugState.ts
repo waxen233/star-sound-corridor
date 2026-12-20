@@ -104,8 +104,17 @@ export class DebugState {
   private dummyMaxCrit = 0
   private fpsSmooth = 60
 
+  private debugRunListeners: Array<() => void> = []
+  /** 控制器订阅“本局刚被调试操作弄脏”的时机，用来立即撤销每日首战检查点。 */
+  onDebugRunMarked(listener: () => void): () => void {
+    this.debugRunListeners.push(listener)
+    return () => { this.debugRunListeners = this.debugRunListeners.filter((l) => l !== listener) }
+  }
+
   markDebugRun(): void {
+    const wasDirty = this.isDebugRun
     this.isDebugRun = true
+    if (!wasDirty) for (const listener of [...this.debugRunListeners]) listener()
   }
 
   hasAnyOverrideOrFlagActive(): boolean {

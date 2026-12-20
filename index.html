@@ -176,6 +176,7 @@
           <span class="sc-brand-tag">异界星图</span>
         </div>
         <nav class="sc-lobby-nav-btns">
+          <button id="sc-btn-daily-title" class="sc-nav-btn sc-nav-daily" type="button"><span class="sc-daily-dot" id="sc-daily-dot" aria-hidden="true"></span>每日挑战</button>
           <div class="sc-crystal-pill" title="永久局外货币：星辉结晶（用于角色养成天赋树）">
             <span id="sc-lobby-crystal-ico" class="sc-ico-slot"></span>
             <span>星辉结晶</span>
@@ -345,6 +346,14 @@
             <input id="sc-sfx-slider" type="range" min="0" max="100" value="80" />
             <strong id="sc-sfx-val">80%</strong>
           </div>
+          <div class="sc-audio-row sc-shake-row">
+            <button id="sc-btn-shake-toggle" class="sc-audio-toggle" type="button" title="屏幕震动独立开关">屏幕震动：开</button>
+          </div>
+        </div>
+        <div id="sc-pause-seed-row" class="sc-pause-seed-row" hidden>
+          <span class="sc-seed-label">本局种子</span>
+          <code id="sc-pause-seed">SC-00000000</code>
+          <span class="sc-seed-tip">复盘排查用</span>
         </div>
         <div class="sc-pause-actions">
           <button id="sc-btn-resume" class="sc-btn sc-btn-accent" type="button">继续探索</button>
@@ -375,7 +384,10 @@
               <span id="sc-rep-kicker" class="sc-ticket-kicker">星音回廊 · 异界探索战报</span>
               <h2 id="sc-rep-title">异界探索战报</h2>
             </div>
-            <div id="sc-rep-stamp" class="sc-grade-stamp">S</div>
+            <div class="sc-ticket-stamps">
+              <span id="sc-rep-daily-badge" class="sc-daily-stamp" hidden>每日挑战 · 12/19</span>
+              <div id="sc-rep-stamp" class="sc-grade-stamp">S</div>
+            </div>
           </div>
 
           <div class="sc-ticket-metrics">
@@ -405,6 +417,8 @@
           <div id="sc-rep-highlight" class="sc-rep-highlight">本局高光评价加载中...</div>
 
           <div class="sc-ticket-actions">
+            <span id="sc-rep-seed" class="sc-run-seed">SC-00000000</span>
+            <button id="sc-btn-copy-report" class="sc-btn sc-btn-dark" type="button" hidden>复制今日战绩</button>
             <button id="sc-btn-retry" class="sc-btn sc-btn-accent" type="button">再次挑战</button>
             <button id="sc-btn-report-home" class="sc-btn sc-btn-dark" type="button">返回星图</button>
           </div>
@@ -427,6 +441,10 @@
         </div>
         <div id="sc-build-synergies" class="sc-build-synergies"></div>
         <div id="sc-build-weapons" class="sc-build-weapons"></div>
+        <h3 class="sc-build-section-title">已持有祝福 <small>实时累计效果</small></h3>
+        <div id="sc-build-boons" class="sc-build-boons"></div>
+        <h3 class="sc-build-section-title">异界代价契约 <small>收益与代价</small></h3>
+        <div id="sc-build-pacts" class="sc-build-pacts"></div>
       </div>
     </section>
 
@@ -457,6 +475,61 @@
         <div id="sc-local-summary" class="sc-local-summary"></div>
         <div id="sc-local-list" class="sc-local-list"></div>
         <p class="sc-local-note">每局真实对局结算后自动记录，最多保留最近 200 场。仅存于当前浏览器，清理站点数据会一起移除；删除本地记录不影响已上传到星音在线榜的成绩。</p>
+      </div>
+    </section>
+
+    <!-- 8.6 今日星音简报：每日挑战唯一入口 -->
+    <section id="sc-daily-modal" class="sc-overlay" hidden>
+      <div class="sc-panel sc-daily-panel" role="dialog" aria-label="今日星音简报">
+        <div class="sc-panel-head sc-daily-head">
+          <div>
+            <span class="sc-daily-kicker">每日星音挑战 / 全员同卷</span>
+            <h2>今日星音简报 <span id="sc-daily-countdown" class="sc-daily-countdown">距离刷新 00:00:00</span></h2>
+          </div>
+          <div class="sc-daily-head-right">
+            <span id="sc-daily-seed" class="sc-daily-seed">DAILY-00000000</span>
+            <button id="sc-btn-close-daily" class="sc-btn sc-btn-dark" type="button">关闭</button>
+          </div>
+        </div>
+        <div class="sc-daily-body">
+          <div class="sc-daily-left">
+            <div class="sc-daily-stage-card">
+              <img id="sc-daily-poster" class="sc-daily-poster" src="./assets/posters/stages/stage_01_starlight_corridor.webp" alt="今日指定章节" />
+              <div class="sc-daily-stage-info">
+                <span id="sc-daily-date" class="sc-daily-date">2026-12-19</span>
+                <strong id="sc-daily-chapter">第 1 章 · 星屑浮空回廊</strong>
+              </div>
+            </div>
+            <div class="sc-daily-hero-card">
+              <canvas id="sc-daily-hero-canvas" class="sc-daily-hero-canvas" width="96" height="96"></canvas>
+              <div>
+                <span class="sc-daily-mini-label">今日指定行者</span>
+                <strong id="sc-daily-hero">千早爱音</strong>
+                <span id="sc-daily-rule-name" class="sc-daily-rule-name">今日法则</span>
+              </div>
+            </div>
+          </div>
+          <div class="sc-daily-right">
+            <div class="sc-daily-rule-box">
+              <span class="sc-daily-mini-label">今日专属星域法则</span>
+              <strong id="sc-daily-rule-title">法则</strong>
+              <p id="sc-daily-rule-desc"></p>
+            </div>
+            <div class="sc-daily-chips">
+              <div><span class="sc-daily-mini-label">今日异象祝福池</span><div id="sc-daily-packs" class="sc-daily-chip-row"></div></div>
+              <div><span class="sc-daily-mini-label">今日主题流派</span><div id="sc-daily-synergies" class="sc-daily-chip-row"></div></div>
+            </div>
+            <div id="sc-daily-reward" class="sc-daily-reward">每日星辉补给 +60 · 今日尚未领取</div>
+            <div class="sc-daily-board">
+              <span class="sc-daily-mini-label" id="sc-daily-board-title">今日首战榜（本机）</span>
+              <div id="sc-daily-top5" class="sc-daily-top5"></div>
+            </div>
+          </div>
+        </div>
+        <div class="sc-daily-foot">
+          <span id="sc-daily-status" class="sc-daily-status">今日首战尚未开始 · 同种子 · 零练度差 · 全武装开放</span>
+          <button id="sc-btn-start-daily" class="sc-btn sc-btn-accent sc-daily-start" type="button">开启今日首战</button>
+        </div>
       </div>
     </section>
 

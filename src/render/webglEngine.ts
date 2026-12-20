@@ -1,10 +1,11 @@
-import { AnimatedSprite, Application, Container, Graphics, Sprite, Text, Texture } from 'pixi.js'
+import { AnimatedSprite, Application, Container, Graphics, Sprite, Text, Texture, TilingSprite } from 'pixi.js'
 import { WORLD, LIMITS } from '../data/config'
 import { CHARS, type CharId } from '../data/characters'
 import { type SceneId, type PillarRect, type EnemyType } from '../data/stages'
 import { getStageMeta } from '../data/stagesRegistry'
 import { weaponSizeScale, type OffensiveSpriteKey } from '../data/weapons'
 import { StageRenderer } from './stageRenderer'
+import { STAGE_FLOOR_TILE_SCALE, StageRealism } from './stageRealism'
 import {
   loadPixelArtAssets,
   mapEnemyToAtlas,
@@ -12,6 +13,23 @@ import {
   type HeroAnimState,
   type PixelArtAssets
 } from '../graphics/pixelArtAtlas'
+
+/** 烘焙一张椭圆暗角贴图：只压暗四周深渊，让悬浮平台与深渊海报分离，不遮中央战场。 */
+function makeAbyssVignetteTexture(): Texture {
+  const canvas = document.createElement('canvas')
+  canvas.width = 512
+  canvas.height = 320
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return Texture.WHITE
+  const g = ctx.createRadialGradient(256, 160, 58, 256, 160, 312)
+  g.addColorStop(0, 'rgba(3,6,16,0)')
+  g.addColorStop(0.56, 'rgba(3,6,16,0.04)')
+  g.addColorStop(0.82, 'rgba(2,4,12,0.33)')
+  g.addColorStop(1, 'rgba(1,2,8,0.82)')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, 512, 320)
+  return Texture.from(canvas)
+}
 
 export interface RenderableEnemy {
   id: number
@@ -223,11 +241,19 @@ interface PooledEnemyVisual {
 export class WebGLEngine {
   readonly app = new Application()
   readonly stageRenderer = new StageRenderer()
+  private readonly stageRealism = new StageRealism()
   private assets: PixelArtAssets | null = null
 
   private worldContainer = new Container()
   private voidParallaxGfx = new Graphics()
+  private abyssPosterSprite = new Sprite(Texture.WHITE)
+  private abyssVignetteSprite = new Sprite(Texture.WHITE)
   private stageSprite = new Sprite()
+  private stageFloor = new TilingSprite({ texture: Texture.WHITE, width: WORLD.PLAY_W, height: WORLD.PLAY_H })
+  private stageFloorMaskGfx = new Graphics()
+  private stageEmblemGfx = new Graphics()
+  private stageSurfaceShadeGfx = new Graphics()
+  private stageStructureGfx = new Graphics()
   private stageDynamicGfx = new Graphics()
   private floorVfxGfx = new Graphics()
   private shadowLayer = new Container()
@@ -258,6 +284,10 @@ export class WebGLEngine {
   private heroVfxSprites: Sprite[] = []
   private heroVfxGlowSprites: Sprite[] = []
   private dynamicLightSprites: Sprite[] = []
+  private landmarkSprites: Sprite[] = []
+  private landmarkCastShadows: Sprite[] = []
+  private landmarkContactShadows: Sprite[] = []
+  private landmarkGlowSprites: Sprite[] = []
   private textPool: Text[] = []
   private currentSceneId: SceneId | null = null
 
@@ -277,6 +307,19 @@ export class WebGLEngine {
 
     this.stageSprite.width = WORLD.WORLD_W
     this.stageSprite.height = WORLD.WORLD_H
+    this.stageFloor.position.set(WORLD.PLAY_MIN_X, WORLD.PLAY_MIN_Y)
+    this.stageFloor.tileScale.set(STAGE_FLOOR_TILE_SCALE)
+    this.stageFloor.visible = false
+    this.stageFloor.mask = this.stageFloorMaskGfx
+    this.abyssPosterSprite.anchor.set(0.5)
+    this.abyssPosterSprite.position.set(WORLD.CENTER_X, WORLD.CENTER_Y)
+    this.abyssPosterSprite.visible = false
+    this.abyssVignetteSprite.anchor.set(0.5)
+    this.abyssVignetteSprite.texture = makeAbyssVignetteTexture()
+    this.abyssVignetteSprite.width = WORLD.WORLD_W + 260
+    this.abyssVignetteSprite.height = WORLD.WORLD_H + 180
+    this.abyssVignetteSprite.position.set(WORLD.CENTER_X, WORLD.CENTER_Y)
+    this.abyssVignetteSprite.alpha = 0.9
     this.spriteLayer.sortableChildren = true
     this.additiveGfx.blendMode = 'add'
     this.additiveSpriteLayer.blendMode = 'add'
@@ -284,7 +327,14 @@ export class WebGLEngine {
 
     this.worldContainer.addChild(
       this.voidParallaxGfx,
+      this.abyssPosterSprite,
+      this.abyssVignetteSprite,
       this.stageSprite,
+      this.stageFloor,
+      this.stageFloorMaskGfx,
+      this.stageEmblemGfx,
+      this.stageSurfaceShadeGfx,
+      this.stageStructureGfx,
       this.stageDynamicGfx,
       this.floorVfxGfx,
       this.ambientShadeGfx,
@@ -298,9 +348,12 @@ export class WebGLEngine {
     )
     this.app.stage.addChild(this.worldContainer, this.screenOverlayGfx)
 
-    // 加载预处理好的透明像素精灵表 + 烘焙 7 种小怪与光影贴图
-    this.assets = await loadPixelArtAssets()
+    // 预处理像素精灵表与章节写实资产并行加载；单张写实素材失败只降级该章节，不阻塞开玩
+    const [assets] = await Promise.all([loadPixelArtAssets(), this.stageRealism.loadAssets()])
+    this.assets = assets
+    if (this.stageRealism.hasFloorTextures()) this.stageSprite.visible = false
     this.initStaticSpritePools()
+    this.initLandmarkPools()
 
     // 预创建对象池化飘字（零 GC）
     for (let i = 0; i < LIMITS.MAX_FLOAT_TEXTS; i++) {
@@ -436,6 +489,72 @@ export class WebGLEngine {
     }
   }
 
+  /** 写实地标对象池：每章最多 4 座，共 4 槽；实体/投影/柔光全部复用，不在每帧建对象。 */
+  private initLandmarkPools(): void {
+    const a = this.assets
+    if (!a) return
+    for (let i = 0; i < 4; i++) {
+      const cast = new Sprite(a.shadowTex)
+      cast.anchor.set(0.5)
+      cast.rotation = Math.PI * 0.25
+      cast.visible = false
+      this.shadowLayer.addChild(cast)
+      this.landmarkCastShadows.push(cast)
+
+      const contact = new Sprite(a.shadowTex)
+      contact.anchor.set(0.5)
+      contact.visible = false
+      this.shadowLayer.addChild(contact)
+      this.landmarkContactShadows.push(contact)
+
+      const glow = new Sprite(a.glowTex)
+      glow.anchor.set(0.5)
+      glow.visible = false
+      this.dynamicLightLayer.addChild(glow)
+      this.landmarkGlowSprites.push(glow)
+
+      const lm = new Sprite(Texture.WHITE)
+      lm.anchor.set(0.5, 0.88)
+      lm.visible = false
+      this.spriteLayer.addChild(lm)
+      this.landmarkSprites.push(lm)
+    }
+  }
+
+  private applySceneVisuals(sceneId: SceneId): void {
+    const floor = this.stageRealism.getFloorTexture(sceneId)
+    if (floor) {
+      this.stageFloor.texture = floor
+      this.stageFloor.visible = true
+      this.stageSprite.visible = false
+    } else {
+      this.stageFloor.visible = false
+      this.stageSprite.visible = true
+      this.stageSprite.texture = this.stageRenderer.getTexture(sceneId)
+    }
+
+    // 全部章节：复用原章节海报作为“场外深渊背景”沉在平台之下，压暗后随镜头慢速视差
+    const poster = this.stageRealism.getPosterTexture(sceneId)
+    if (poster) {
+      this.abyssPosterSprite.texture = poster
+      this.abyssPosterSprite.width = WORLD.WORLD_W + 420
+      this.abyssPosterSprite.height = (WORLD.WORLD_W + 420) * (poster.height / Math.max(1, poster.width))
+      this.abyssPosterSprite.tint = 0x5b6282
+      this.abyssPosterSprite.alpha = 0.74
+      this.abyssPosterSprite.visible = true
+    } else {
+      this.abyssPosterSprite.visible = false
+    }
+
+    this.stageRealism.drawStaticLayers(
+      sceneId,
+      this.stageFloorMaskGfx,
+      this.stageEmblemGfx,
+      this.stageSurfaceShadeGfx,
+      this.stageStructureGfx
+    )
+  }
+
   attachDebugOverlay(container: Container): void {
     this.worldContainer.addChild(container)
   }
@@ -446,7 +565,7 @@ export class WebGLEngine {
   renderFrame(snap: RenderSnapshot): void {
     if (this.currentSceneId !== snap.sceneId) {
       this.currentSceneId = snap.sceneId
-      this.stageSprite.texture = this.stageRenderer.getTexture(snap.sceneId)
+      this.applySceneVisuals(snap.sceneId)
     }
 
     const sx = (snap.shake > 0 ? (Math.random() - 0.5) * snap.shake : 0) + (snap.camKickX || 0)
@@ -454,9 +573,20 @@ export class WebGLEngine {
 
     this.worldContainer.scale.set(snap.camScale)
     this.worldContainer.position.set(-snap.camX * snap.camScale + sx, -snap.camY * snap.camScale + sy)
+    if (this.abyssPosterSprite.visible) {
+      // 视差 0.82：镜头移动 100px 时海报只跟 82px，慢速浮动形成深渊纵深；暗角跟随同一视差层
+      const refCamX = WORLD.CENTER_X - snap.visW * 0.5
+      const refCamY = WORLD.CENTER_Y - snap.visH * 0.5
+      const driftX = (snap.camX - refCamX) * 0.82
+      const driftY = (snap.camY - refCamY) * 0.82
+      this.abyssPosterSprite.position.set(WORLD.CENTER_X + driftX, WORLD.CENTER_Y + driftY + Math.sin(snap.elapsed * 0.42) * 5)
+      this.abyssVignetteSprite.position.set(WORLD.CENTER_X + driftX, WORLD.CENTER_Y + driftY)
+    } else {
+      this.abyssVignetteSprite.position.set(WORLD.CENTER_X, WORLD.CENTER_Y)
+    }
 
     const pSpd = snap.player ? Math.hypot(snap.player.vx, snap.player.vy) : 0
-    this.stageRenderer.drawDynamicEffects(
+    this.stageRealism.drawDynamicEffects(
       snap.sceneId,
       this.voidParallaxGfx,
       this.stageDynamicGfx,
@@ -468,7 +598,10 @@ export class WebGLEngine {
       snap.visH,
       snap.player ? snap.player.x : WORLD.CENTER_X,
       snap.player ? snap.player.y : WORLD.CENTER_Y,
-      pSpd
+      pSpd,
+      snap.player ? snap.player.vx : 0,
+      snap.player ? snap.player.vy : 0,
+      snap.player ? snap.player.dashTimer : 0
     )
 
     this.drawFloorAndZones(snap)
@@ -681,58 +814,8 @@ export class WebGLEngine {
     const g = this.entityGfx
     g.clear()
 
-    // 异次元星能障碍石柱（替换旧版深灰占位方块，带章节主题色脉冲晶核与符文棱角）
-    const stageAccent = getStageMeta(snap.sceneId).accentNum
-    for (let pi = 0; pi < snap.pillars.length; pi++) {
-      const p = snap.pillars[pi]
-      const cx = p.x + p.w * 0.5
-      const cy = p.y + p.h * 0.5
-      const cut = 9
-      const pulse = 0.52 + 0.36 * Math.sin(snap.elapsed * 3.0 + pi * 1.57)
-
-      // 落地投影与微弱星能外光晕
-      g.ellipse(cx + 3, p.y + p.h + 4, p.w * 0.54, p.h * 0.22).fill({ color: 0x05050a, alpha: 0.62 })
-      g.circle(cx, cy, p.w * 0.66).fill({ color: stageAccent, alpha: 0.07 * pulse })
-
-      // 八角切角黑曜石底座
-      g.poly([
-        p.x + cut, p.y,
-        p.x + p.w - cut, p.y,
-        p.x + p.w, p.y + cut,
-        p.x + p.w, p.y + p.h - cut,
-        p.x + p.w - cut, p.y + p.h,
-        p.x + cut, p.y + p.h,
-        p.x, p.y + p.h - cut,
-        p.x, p.y + cut
-      ]).fill({ color: 0x12131f }).stroke({ color: stageAccent, width: 1.6, alpha: 0.55 })
-
-      // 上层立体斜切台面（营造高度与金属质感）
-      const inset = 6
-      const topY = p.y - 6
-      const icut = 6
-      g.poly([
-        p.x + inset + icut, topY + inset,
-        p.x + p.w - inset - icut, topY + inset,
-        p.x + p.w - inset, topY + inset + icut,
-        p.x + p.w - inset, p.y + p.h - inset - 8 - icut,
-        p.x + p.w - inset - icut, p.y + p.h - inset - 8,
-        p.x + inset + icut, p.y + p.h - inset - 8,
-        p.x + inset, p.y + p.h - inset - 8 - icut,
-        p.x + inset, topY + inset + icut
-      ]).fill({ color: 0x1d1f30 }).stroke({ color: 0xffffff, width: 1, alpha: 0.16 })
-
-      // 中央发光菱形星核 + 四角符文连线
-      const coreCy = cy - 4
-      const cr = 9 + pulse * 1.8
-      g.moveTo(cx - p.w * 0.34, coreCy).lineTo(cx + p.w * 0.34, coreCy)
-        .moveTo(cx, coreCy - p.h * 0.32).lineTo(cx, coreCy + p.h * 0.32)
-        .stroke({ color: stageAccent, width: 1.2, alpha: 0.35 })
-      g.poly([cx, coreCy - cr, cx + cr, coreCy, cx, coreCy + cr, cx - cr, coreCy])
-        .fill({ color: stageAccent, alpha: 0.28 + pulse * 0.35 })
-        .stroke({ color: stageAccent, width: 1.8, alpha: 0.9 })
-      g.poly([cx, coreCy - 4, cx + 4, coreCy, cx, coreCy + 4, cx - 4, coreCy])
-        .fill({ color: 0xffffff, alpha: 0.7 + pulse * 0.3 })
-    }
+    // 旧几何菱形石柱已替换为写实章节地标精灵：由 syncLandmarkSprites 负责实体、双向投影与柔光
+    this.syncLandmarkSprites(snap)
 
     // 场地可破坏星能共振晶柱（去乐队化替代旧音箱）
     for (const sp of snap.speakers) {
@@ -1227,10 +1310,12 @@ export class WebGLEngine {
 
     // 4. 手绘像素进攻武备精灵渲染（强制使用 weapons_offensive_sheet.json，禁用几何占位替代本体）
     const sheet = a.weaponsOffensiveSheet
+    const bloodSheet = a.weaponsBloodSheet
     const getOffensiveTex = (key: OffensiveSpriteKey, lv: number): Texture | null => {
-      if (!sheet) return null
+      const activeSheet = key === 'vital_thorns' || key === 'crimson_core' ? bloodSheet : sheet
+      if (!activeSheet) return null
       const frameIdx = lv >= 8 ? (Math.floor(snap.elapsed * 8) % 2 === 0 ? 2 : 3) : lv >= 4 ? 1 : 0
-      return sheet.textures[`${key}_${frameIdx}`] || sheet.textures[`${key}_0`] || null
+      return activeSheet.textures[`${key}_${frameIdx}`] || activeSheet.textures[`${key}_0`] || null
     }
 
     // 4a. 追踪星能球 / 投掷星剑 / 弹射棱镜 投射物精灵同步
@@ -1297,6 +1382,52 @@ export class WebGLEngine {
 
     // 6. WebGL 轻量动态光照遮罩与径向光源同步（柔和照亮地面，绝不遮暗敌方红弹）
     this.syncDynamicLighting(snap)
+  }
+
+  /** 写实章节地标：实体精灵 + 斜向长投影 + 贴地接触暗影 + 低亮章节柔光，全部池化复用。 */
+  private syncLandmarkSprites(snap: RenderSnapshot): void {
+    const tex = this.stageRealism.getLandmarkTexture(snap.sceneId)
+    const scale = this.stageRealism.getLandmarkScale(snap.sceneId)
+    const accent = getStageMeta(snap.sceneId).accentNum
+    for (let i = 0; i < 4; i++) {
+      const lm = this.landmarkSprites[i]
+      const cast = this.landmarkCastShadows[i]
+      const contact = this.landmarkContactShadows[i]
+      const glow = this.landmarkGlowSprites[i]
+      const p = snap.pillars[i]
+      if (!lm || !cast || !contact || !glow || !p || !tex) {
+        if (lm) lm.visible = false
+        if (cast) cast.visible = false
+        if (contact) contact.visible = false
+        if (glow) glow.visible = false
+        continue
+      }
+      const k = p.w / 56
+      const baseX = p.x + p.w * 0.5
+      const baseY = p.y + p.h * 0.88
+      lm.texture = tex
+      lm.visible = true
+      lm.position.set(baseX, baseY)
+      lm.scale.set(scale)
+      lm.zIndex = Math.round(baseY)
+      lm.alpha = 1
+
+      // 斜向长投影朝右下延伸，模拟统一斜上方光照；接触暗影压住底座下沿
+      cast.visible = true
+      cast.position.set(baseX + 18 * k, baseY + 10 * k)
+      cast.scale.set(2.45 * k, 1.28 * k)
+      cast.alpha = 0.9
+      contact.visible = true
+      contact.position.set(baseX + 1.5, baseY + 2)
+      contact.scale.set(1.42 * k, 0.82 * k)
+      contact.alpha = 1
+
+      glow.visible = true
+      glow.position.set(baseX, baseY - 12 * k)
+      glow.tint = accent
+      glow.scale.set(2.45 * k)
+      glow.alpha = 0.13 + 0.025 * Math.sin(snap.elapsed * 1.45 + i * 1.6)
+    }
   }
 
   private syncDynamicLighting(snap: RenderSnapshot): void {

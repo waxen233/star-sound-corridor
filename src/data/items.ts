@@ -170,8 +170,19 @@ export const THEME_PACKS: Record<ThemePackId, ThemePackDef> = {
   }
 }
 
+/** V3 血牛流专属祝福：不设 maxStacks，控制器统一封顶 Lv.10。 */
+export const BLOOD_BOONS: BoonDef[] = [
+  { id: 'b_heavy_frame', name: '重装体魄', rarity: 'rare', layer: 'base', icon: 'aegis', desc: '最大生命 +35，减伤 +5%/级（上限45%），移速 -2%/级' },
+  { id: 'b_vital_power', name: '生命转化', rarity: 'rare', layer: 'base', icon: 'might', desc: '每 20 最大生命使主角与全武装伤害 +3.5%/级' },
+  { id: 'b_titan_scale', name: '巨象压迫', rarity: 'rare', layer: 'base', icon: 'weapon_size', desc: '每 40 最大生命使全武装体积与范围 +3.5%/级（上限3.2×）' },
+  { id: 'b_thorn_rebound', name: '厚甲荆棘', rarity: 'rare', layer: 'base', icon: 'aegis', desc: '受击向周围释放最大生命×100%/级的震荡反伤（1.2s冷却）' },
+  { id: 'b_overheal_shield', name: '生机溢出', rarity: 'rare', layer: 'base', icon: 'vitality', desc: '溢出治疗的 150%/级 转化为护盾（仍受50%生命上限约束）' },
+  { id: 'b_eternal_ember', name: '薪火长生', rarity: 'rare', layer: 'base', icon: 'regen', desc: '每通关 1 关永久增加 +12/级 最大生命并立即回复等量生命' }
+]
+
 export const ALL_BOONS: BoonDef[] = [
   ...BASE_BOONS,
+  ...BLOOD_BOONS,
   ...CHAPTER_BUCKET_TERRAIN,
   ...CHAPTER_BUCKET_OVERCLOCK,
   ...CHAPTER_BUCKET_GAMBLER,
@@ -189,7 +200,7 @@ export function findBoon(id: string): BoonDef | undefined {
 }
 
 export function buildRunBoonPool(chapterId: ChapterId, activeThemePacks: ThemePackId[]): BoonDef[] {
-  const pool: BoonDef[] = [...BASE_BOONS, ...getChapterBoons(chapterId)]
+  const pool: BoonDef[] = [...BASE_BOONS, ...BLOOD_BOONS, ...getChapterBoons(chapterId)]
   for (const tp of activeThemePacks) {
     const def = THEME_PACKS[tp]
     if (def) pool.push(...def.boons)
@@ -224,8 +235,8 @@ export const PACT_CARDS: PactCardDef[] = [
     name: '碎星契约',
     price: 75,
     upside: '全部武装伤害 +42%',
-    downside: '最大生命上限 -22%',
-    desc: '【契约】全部武装伤害 +42%；【代价】最大生命上限永久 -22%'
+    downside: '最大生命上限 -28%',
+    desc: '【契约】全部武装伤害 +42%；【代价】最大生命上限永久 -28%'
   },
   {
     id: 'pact_horde_fuse',
@@ -233,8 +244,8 @@ export const PACT_CARDS: PactCardDef[] = [
     name: '狂潮引信',
     price: 45,
     upside: '金币收益 +45%、武装冷却 -12%',
-    downside: '怪物血量与刷新密度 +25%',
-    desc: '【契约】金币收益 +45%、武装冷却 -12%；【代价】敌怪血量与刷怪密度 +25%'
+    downside: '怪物血量与刷新密度 +32%',
+    desc: '【契约】金币收益 +45%、武装冷却 -12%；【代价】敌怪血量与刷怪密度 +32%'
   },
   {
     id: 'pact_glass_edge',
@@ -242,8 +253,8 @@ export const PACT_CARDS: PactCardDef[] = [
     name: '玻璃锋芒',
     price: 75,
     upside: '暴击率 +20%、暴击伤害 +45%',
-    downside: '自身承受伤害 +35%',
-    desc: '【契约】暴击率 +20%、暴击伤害 +45%；【代价】自身受到的所有伤害 +35%'
+    downside: '自身承受伤害 +45%',
+    desc: '【契约】暴击率 +20%、暴击伤害 +45%；【代价】自身受到的所有伤害 +45%'
   },
   {
     id: 'pact_lone_star',
@@ -251,8 +262,8 @@ export const PACT_CARDS: PactCardDef[] = [
     name: '孤星独行',
     price: 45,
     upside: '普攻与当前武装伤害 +35%',
-    downside: '本局无法再扩展新武装槽位',
-    desc: '【契约】普攻与当前武装伤害 +35%；【代价】锁定武装槽位（已装备武装仍可升至 Lv.8）'
+    downside: '锁定武装槽位，商店刷新费用 +25%',
+    desc: '【契约】普攻与当前武装伤害 +35%；【代价】锁定武装槽位（已装备武装仍可升至 Lv.8），商店刷新费用 +25%'
   },
   {
     id: 'pact_void_overclock',
@@ -260,8 +271,8 @@ export const PACT_CARDS: PactCardDef[] = [
     name: '虚空超频',
     price: 75,
     upside: '武装频率 +28%、体积 +18%',
-    downside: '闪避冷却 +30%',
-    desc: '【契约】武装触发频率 +28%、体积 +18%；【代价】闪避冷却延长 +30%'
+    downside: '闪避冷却 +38%',
+    desc: '【契约】武装触发频率 +28%、体积 +18%；【代价】闪避冷却延长 +38%'
   },
   {
     id: 'pact_greed_prism',
@@ -269,8 +280,8 @@ export const PACT_CARDS: PactCardDef[] = [
     name: '贪婪棱镜',
     price: 25,
     upside: '立即获 120 金币、精英双倍掉金',
-    downside: '敌怪移速 +18%',
-    desc: '【契约】立即获得 120 金币且精英双倍掉金；【代价】全体敌怪移速 +18%'
+    downside: '敌怪移速 +24%',
+    desc: '【契约】立即获得 120 金币且精英双倍掉金；【代价】全体敌怪移速 +24%'
   },
   {
     id: 'pact_two_coin',
@@ -298,6 +309,42 @@ export const PACT_CARDS: PactCardDef[] = [
     upside: '过关随机 1 件已装备武装 +1 级',
     downside: '强制扣除当前 35% 金币，25% 概率本关最大生命 -15%',
     desc: '【真赌博】过关随机 1 件武装 +1 级；【代价】扣除 35% 金币，且 25% 概率本关最大生命 -15%'
+  },
+  {
+    id: 'pact_blood_oath',
+    icon: 'pact',
+    name: '血祭圣约',
+    price: 75,
+    upside: '最大生命 +45%，反伤与生命转化伤害 +35%',
+    downside: '移速 -18%，闪避无敌帧 -30%',
+    desc: '【契约】最大生命 +45%，反伤与生命转化伤害 +35%；【代价】移速 -18%，闪避无敌帧缩短 30%'
+  },
+  {
+    id: 'pact_burn_life',
+    icon: 'pact',
+    name: '折寿超载',
+    price: 75,
+    upside: '全武装频率 +35%，暴击伤害 +40%',
+    downside: '每 8 秒流失 4% 当前生命（最低留 1 血）',
+    desc: '【契约】全武装频率 +35%，暴伤 +40%；【代价】每 8 秒流失 4% 当前生命（最低留 1 血）'
+  },
+  {
+    id: 'pact_blind_fury',
+    icon: 'pact',
+    name: '盲目狂怒',
+    price: 75,
+    upside: '全伤害 +55%',
+    downside: '拾取范围 -35%，每关商店少 1 个商品槽',
+    desc: '【契约】全伤害 +55%；【代价】拾取范围 -35%，每关商店少 1 个商品槽'
+  },
+  {
+    id: 'pact_doom_wheel',
+    icon: 'dice',
+    name: '厄运轮盘',
+    price: 45,
+    upside: '立即随机使 2 件已装备武装 +1 级',
+    downside: '精英出现率 +20%，首领血量 +35%',
+    desc: '【真赌博】立即随机使 2 件已装备武装 +1 级；【代价】精英出现率额外 +20%，首领血量 +35%'
   },
   {
     id: 'pact_sky_miracle',

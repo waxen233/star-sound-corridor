@@ -44,6 +44,26 @@ import { debugState } from '../debug/debugState'
 import { SpatialHashGrid } from '../systems/spatialHash'
 import { ObjectPool } from '../systems/pool'
 import { AudioManager } from '../systems/audio'
+import { createNativeRng, createSeededRng, generateNormalRunSeed, type SeededRng } from '../systems/seededRng'
+import { dailyStageSeed, formatDailyDate, generateDailyChallenge, makeDailyRunId, type DailyChallengeConfig, type DailyRuleId } from '../systems/dailyChallenge'
+import { clearDailyCheckpoint, loadDailyCheckpoint, saveDailyCheckpoint, DAILY_CHECKPOINT_VERSION, DAILY_RNG_STREAMS, type DailyCheckpoint, type DailyRngStream } from '../systems/dailyResume'
+import {
+  BLOOD_MAX_REDUCTION,
+  PICKUP_BONUS_CAP,
+  SHOP_HARDCORE_EXTRA,
+  vitalPowerBonus,
+  titanScaleBonus,
+  heavyFrameReduction,
+  vitalThornDamage,
+  crimsonCoreProfile,
+  thornReboundDamage,
+  overhealShield,
+  eternalEmberGain,
+  isAtGlobalCap,
+  earlyStageGoldMul,
+  hardcoreMonsterMul,
+  riftExecutionDamage
+} from '../systems/bloodEconomy'
 import {
   createEmptyGearBonuses,
   saveRunPayload,
@@ -122,6 +142,9 @@ export interface EnemyEntity extends RenderableEnemy {
   hasEnteredArena: boolean
   isFlanker: boolean
   enrageTimer: number
+  riftExecCd: number
+  /** 每日法则「无尽前哨」空降的限时首领：击杀不触发过关结算 */
+  isOutpostBoss?: boolean
 }
 
 export interface ProjectileEntity extends RenderableProjectile {
@@ -303,12 +326,26 @@ export interface GameOverReport {
   runElapsed: number
   grade: 'SSS' | 'SS' | 'S' | 'A'
   serial: string
+  /** 本局种子：普通局为 SC-XXXXXXXX，每日挑战为当天 DAILY-YYYYMMDD */
+  runSeed: string
   isDebugRun: boolean
   highlightLine: string
   newlyUnlocked: string[]
   damageBreakdown: Array<{ id: string; name: string; dmg: number; pct: number; colorHex: string }>
   relics: EquippedRelic[]
   synergies: ActiveSynergyInfo[]
+  /** 双流派涌现名称（用于每日战绩分享） */
+  emergences?: string[]
+  /** 每日星音挑战专属结算（普通对局为 undefined） */
+  daily?: {
+    date: string
+    seed: string
+    ruleName: string
+    attemptKind: 'official' | 'practice'
+    featuredSynergies: string[]
+    runId?: string
+    voidedByDebug?: boolean
+  }
 }
 
 export function expToNextLevel(lv: number): number {
@@ -323,7 +360,9 @@ export function expToNextLevel(lv: number): number {
 
 export function getShopPriceMul(stageNum: number): number {
   const s = Math.max(1, stageNum)
-  return 1 + (s - 1) * 0.22 + Math.pow(Math.max(0, s - 1), 1.45) * 0.08
+  const base = 1 + (s - 1) * 0.22 + Math.pow(Math.max(0, s - 1), 1.45) * 0.08
+  // V3：第 16 关硬核起额外叠乘陡峭指数段，无上限。
+  return s >= 16 ? base * Math.pow(SHOP_HARDCORE_EXTRA, s - 15) : base
 }
 
 export class GameController {
@@ -526,7 +565,8 @@ export class GameController {
       armBreakTimer: 0,
       hasEnteredArena: false,
       isFlanker: false,
-      enrageTimer: 0
+      enrageTimer: 0,
+      riftExecCd: 0
     }),
     96,
     420
@@ -648,7 +688,27 @@ export class GameController {
   private thrownBladeCd = 0.9
   private prismRicochetCd = 1.2
   private orbitSwordPierceCd = 1.6
+  private vitalThornCd = 0
+  private crimsonCoreCd = 0
+  private crimsonCoreNovaCharge = 0
+  private thornReboundCd = 0
+  private bloodOverchargeCd = 0
+  private burnLifeTimer = 0
+  private endlessBossTimer = 45
+  private shakeBlockTimer = 0
+  screenShakeEnabled = true
+  private pendingBloodWaves: Array<{ x: number; y: number; delay: number; radius: number; dmg: number }> = []
   private hudThrottle = 0
+  /** V3 每日星音挑战：规范种子 + 规则上下文（普通对局为 null） */
+  daily: DailyChallengeConfig | null = null
+  dailyAttemptKind: 'official' | 'practice' | null = null
+  /** 本局种子标识（普通局随机生成，每日局使用当天规范种子） */
+  runSeed = generateNormalRunSeed()
+  private dailyRuleId: DailyRuleId | null = null
+  private dailyStreams: Record<'stage' | 'draft' | 'shop' | 'spawn' | 'combat', SeededRng> | null = null
+  /** 每日首战若中途碰了调试，保留首战已锁资格但立刻作废本局检查点与结算入账。 */
+  dailyVoidedByDebug = false
+  private dailyRunId = ''
 
   constructor(hooks: GameHooks) {
     this.hooks = hooks
@@ -659,6 +719,16 @@ export class GameController {
     }
     this.isCoarsePointer = typeof window !== 'undefined' ? (window.matchMedia?.('(pointer: coarse)').matches ?? false) : false
     this.sceneDef = getSceneById(this.chapterId)
+    debugState.onDebugRunMarked(() => {
+      if (!this.daily) return
+      if (this.dailyAttemptKind === 'official') this.dailyVoidedByDebug = true
+      this.clearDailyCheckpoint()
+    })
+  }
+
+  /** 取得指定随机流：每日用稳定种子流，普通局用动态 Math.random 适配器。 */
+  private getRng(stream: 'stage' | 'draft' | 'shop' | 'spawn' | 'combat'): SeededRng {
+    return this.dailyStreams?.[stream] ?? createNativeRng()
   }
 
   // ============ 公开控制接口 ============
@@ -667,7 +737,152 @@ export class GameController {
     return loadRunPayload()
   }
 
+  /** 生成零 DOM 的每日安全点快照：只抓可变运行态，不抓 Pixi/音频/输入连接。 */
+  private buildDailyRuntimePayload(): Record<string, unknown> {
+    const skip = new Set([
+      'audio', 'hooks', 'bestScore', 'isCoarsePointer', 'visW', 'visH', 'keys',
+      'sepGrid', 'enemyGrid', 'enemyPool', 'projPool', 'gemPool', 'coinPool',
+      'particlePool', 'sparkPool', 'floatTextPool', 'dailyStreams'
+    ])
+    const payload: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(this)) {
+      if (skip.has(key) || typeof value === 'function' || value === undefined) continue
+      try {
+        if (value instanceof Set) payload[key] = { __scType: 'Set', values: [...value] }
+        else if (value instanceof Map) payload[key] = { __scType: 'Map', entries: [...value.entries()] }
+        else payload[key] = JSON.parse(JSON.stringify(value))
+      } catch {
+        // 某个纯表现缓存不可序列化时不能拖垮存档；其余核心字段照常落盘。
+      }
+    }
+    return payload
+  }
+
+  private persistDailyCheckpoint(): void {
+    if (!this.daily || debugState.isDebugRun || this.dailyVoidedByDebug) return
+    if (this.state !== 'draft' && this.state !== 'shop' && this.state !== 'playing') return
+    if (!this.dailyStreams) return
+    const phase = this.state === 'draft' ? 'draft' : this.state === 'shop' ? 'shop' : this.stagePhase === 'intermission' ? 'intermission_walk' : 'runtime'
+    const rng = {} as Record<DailyRngStream, number>
+    for (const stream of DAILY_RNG_STREAMS) rng[stream] = this.dailyStreams[stream].snapshot()
+    saveDailyCheckpoint({
+      version: DAILY_CHECKPOINT_VERSION,
+      savedAt: Date.now(),
+      date: this.daily.date,
+      seed: this.runSeed,
+      runId: this.dailyRunId,
+      attemptKind: this.dailyAttemptKind || 'practice',
+      phase,
+      payload: this.buildDailyRuntimePayload(),
+      rng
+    })
+  }
+
+  /** 公开给调试隔离监听器：作废每日检查点但保留正式首战已锁定的事实。 */
+  public clearDailyCheckpoint(): void {
+    clearDailyCheckpoint()
+  }
+
+  /** 从每日安全点恢复：仅当天、仅标题页，校验种子/规则与五条 RNG 流后原位还原。 */
+  resumeDailyCheckpoint(): boolean {
+    const cp: DailyCheckpoint | null = loadDailyCheckpoint()
+    if (!cp || this.state !== 'title') return false
+    if (cp.date !== formatDailyDate()) return false
+    const cfg = generateDailyChallenge(cp.date)
+    if (cp.seed !== cfg.seed) return false
+    this.audio.unlock()
+    this.daily = cfg
+    this.dailyAttemptKind = cp.attemptKind
+    this.runSeed = cfg.seed
+    this.dailyRuleId = cfg.rule.id
+    this.dailyVoidedByDebug = false
+    this.dailyRunId = cp.runId
+    this.dailyStreams = {
+      stage: createSeededRng(`${cfg.seed}:stage`),
+      draft: createSeededRng(`${cfg.seed}:draft`),
+      shop: createSeededRng(`${cfg.seed}:shop`),
+      spawn: createSeededRng(`${cfg.seed}:spawn`),
+      combat: createSeededRng(`${cfg.seed}:combat`)
+    }
+    for (const stream of DAILY_RNG_STREAMS) this.dailyStreams[stream].restore(cp.rng[stream])
+    for (const [key, value] of Object.entries(cp.payload)) {
+      try {
+        if (key === 'dailyStreams' || key === 'audio' || key === 'hooks') continue
+        const holder = value as { __scType?: string; values?: unknown[]; entries?: Array<[unknown, unknown]> } | null
+        if (holder && typeof holder === 'object' && holder.__scType === 'Set') {
+          ;(this as unknown as Record<string, unknown>)[key] = new Set(holder.values || [])
+        } else if (holder && typeof holder === 'object' && holder.__scType === 'Map') {
+          ;(this as unknown as Record<string, unknown>)[key] = new Map(holder.entries || [])
+        } else {
+          ;(this as unknown as Record<string, unknown>)[key] = JSON.parse(JSON.stringify(value))
+        }
+      } catch {
+        return false
+      }
+    }
+    this.dailyStreams = {
+      stage: createSeededRng(`${cfg.seed}:stage`),
+      draft: createSeededRng(`${cfg.seed}:draft`),
+      shop: createSeededRng(`${cfg.seed}:shop`),
+      spawn: createSeededRng(`${cfg.seed}:spawn`),
+      combat: createSeededRng(`${cfg.seed}:combat`)
+    }
+    for (const stream of DAILY_RNG_STREAMS) this.dailyStreams[stream].restore(cp.rng[stream])
+    const restoredState = (this as unknown as { state: GameState }).state
+    this.audio.setBgmScene(restoredState === 'shop' ? 'shop' : 'battle')
+    this.hooks.onStateChange(restoredState)
+    if (restoredState === 'draft') this.hooks.onOpenDraft(this.draftOptions, this.draftRerolls, this.draftBanishes)
+    else if (restoredState === 'shop') this.hooks.onOpenShop(this.shopItems, this.getShopRefreshCost(), this.gold, this.isPactShop)
+    else if (restoredState === 'playing') this.hooks.onPrewarmScene(this.chapterId)
+    this.emitHud()
+    return true
+  }
+
   startNewRun(charId: CharId, mode: GameMode, startStage = 1, chapterId: ChapterId = 'stage_01_starlight_corridor'): void {
+    this.clearDailyCheckpoint()
+    this.daily = null
+    this.dailyAttemptKind = null
+    this.dailyVoidedByDebug = false
+    this.dailyRunId = ''
+    this.runSeed = generateNormalRunSeed()
+    this.dailyRuleId = null
+    this.dailyStreams = null
+    this.startNewRunInternal(charId, mode, startStage, chapterId)
+  }
+
+  /** 每日星音挑战专用启动：所有数值随机都走当天规范种子 */
+  startDailyChallenge(config: DailyChallengeConfig, kind: 'official' | 'practice'): void {
+    this.clearDailyCheckpoint()
+    this.daily = config
+    this.dailyAttemptKind = kind
+    this.runSeed = config.seed
+    this.dailyRuleId = config.rule.id
+    this.dailyVoidedByDebug = false
+    this.dailyRunId = makeDailyRunId(config.date, kind === 'official')
+    // 按用途拆分五条独立子流：选牌、商店、刷新、战斗互不消耗彼此的随机数
+    this.dailyStreams = {
+      stage: createSeededRng(`${config.seed}:stage`),
+      draft: createSeededRng(`${config.seed}:draft`),
+      shop: createSeededRng(`${config.seed}:shop`),
+      spawn: createSeededRng(`${config.seed}:spawn`),
+      combat: createSeededRng(`${config.seed}:combat`)
+    }
+    this.startNewRunInternal(config.charId, 'normal', 1, config.chapterId)
+  }
+
+  private withDailyRng<T>(fn: () => T, stream: 'stage' | 'draft' | 'shop' | 'spawn' | 'combat' = 'combat'): T {
+    const rng = this.dailyStreams?.[stream]
+    if (!this.daily || !rng) return fn()
+    const original = Math.random
+    Math.random = () => rng.next()
+    try {
+      return fn()
+    } finally {
+      Math.random = original
+    }
+  }
+
+  private startNewRunInternal(charId: CharId, mode: GameMode, startStage = 1, chapterId: ChapterId = 'stage_01_starlight_corridor'): void {
     debugState.resetRunTelemetry()
     if (!debugState.isDebugRun) clearRunPayload()
     this.audio.unlock()
@@ -678,8 +893,9 @@ export class GameController {
     const initStage = Math.max(1, Math.round(startStage))
     this.stageNum = initStage
     this.score = 0
-    this.talentBonuses = progression.getHeroTalentBonuses(charId)
+    this.talentBonuses = this.daily ? createEmptyTalentBonuses() : progression.getHeroTalentBonuses(charId)
     this.gold = this.talentBonuses.startGold
+    if (this.dailyRuleId === 'red_market') this.gold += 80
     this.runCrystalsEarned = 0
     this.kills = 0
     this.comboStreak = 0
@@ -735,18 +951,23 @@ export class GameController {
     this.banishedIds.clear()
 
     // 第三层单局随机异象池：从 3 大主题包中随机抽取 2 包投入本局
-    const allPacks: ThemePackId[] = ['terrain', 'gambler', 'combo']
-    for (let i = allPacks.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1))
-      const tmp = allPacks[i]
-      allPacks[i] = allPacks[j]
-      allPacks[j] = tmp
+    if (this.daily) {
+      this.runThemePacks = [...this.daily.themePacks] as ThemePackId[]
+    } else {
+      const allPacks: ThemePackId[] = ['terrain', 'gambler', 'combo']
+      for (let i = allPacks.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1))
+        const tmp = allPacks[i]
+        allPacks[i] = allPacks[j]
+        allPacks[j] = tmp
+      }
+      this.runThemePacks = [allPacks[0], allPacks[1]]
     }
-    this.runThemePacks = [allPacks[0], allPacks[1]]
 
     const ch = CHARS[charId]
     this.player.charId = charId
-    const scaledMaxHp = Math.round(ch.hp * (1 + this.talentBonuses.maxHpPct))
+    let scaledMaxHp = Math.round(ch.hp * (1 + this.talentBonuses.maxHpPct))
+    if (this.dailyRuleId === 'blood_trial') scaledMaxHp += 80
     this.player.maxHp = scaledMaxHp
     this.player.hp = scaledMaxHp
     this.player.shield = ch.shield + this.talentBonuses.shieldFlat
@@ -763,12 +984,16 @@ export class GameController {
     this.player.regenTimer = 10
 
     this.enterStage(initStage)
+    if (this.dailyRuleId === 'blood_trial') this.addOrUpgradeWeapon('vital_thorns')
+    if (this.dailyRuleId === 'starblade') this.addOrUpgradeWeapon('thrown_blade')
+    if (this.dailyRuleId === 'all_in') this.applyPactCard('pact_fate_dice')
     const p1 = THEME_PACKS[this.runThemePacks[0]].name
     const p2 = THEME_PACKS[this.runThemePacks[1]].name
     this.hooks.onBanner(`本局星域祝福池：${p1} + ${p2}`, `第 ${initStage} 关 · ${this.sceneDef.name}`, 'normal')
     if (this.pendingStartDrafts.length > 0) {
       this.openNextDraft()
     }
+    this.persistDailyCheckpoint()
   }
 
   resumeSavedRun(): boolean {
@@ -776,6 +1001,12 @@ export class GameController {
     if (!save) return false
     debugState.resetRunTelemetry()
     this.audio.unlock()
+    this.daily = null
+    this.dailyAttemptKind = null
+    this.dailyRuleId = null
+    this.dailyStreams = null
+    this.dailyVoidedByDebug = false
+    this.runSeed = /^SC-[0-9A-F]{8}$/.test(save.runSeed || '') ? (save.runSeed as string) : generateNormalRunSeed()
     this.selectedChar = save.charId
     this.talentBonuses = progression.getHeroTalentBonuses(save.charId)
     this.runCrystalsEarned = 0
@@ -866,6 +1097,17 @@ export class GameController {
     }
   }
 
+  /** 供「构筑详情」悬浮面板短暂冻结战斗，不弹出暂停菜单。 */
+  suspendForInspect(): boolean {
+    if (this.state !== 'playing') return false
+    this.state = 'paused'
+    return true
+  }
+
+  resumeFromInspect(shouldResume: boolean): void {
+    if (shouldResume && this.state === 'paused') this.state = 'playing'
+  }
+
   returnToTitle(): void {
     this.clearStageEntities()
     this.audio.setBgmScene('lobby')
@@ -889,7 +1131,8 @@ export class GameController {
     const maxCd = this.getDashMaxCd()
     this.player.dashCd = maxCd
     this.player.dashTimer = 0.16
-    this.player.invuln = Math.max(this.player.invuln, 0.24)
+    // 血祭圣约：闪避无敌帧缩短 30%（仍保留短暂保护，防贴脸瞬杀）
+    this.player.invuln = Math.max(this.player.invuln, this.pacts.has('pact_blood_oath') ? 0.168 : 0.24)
     this.player.dashVx = dx * 760
     this.player.dashVy = dy * 760
     this.audio.dash()
@@ -944,7 +1187,7 @@ export class GameController {
     this.player.ultCdRemain = debugState.flags.infiniteUlt ? 0 : this.player.ultMaxCd
     this.player.energy = debugState.flags.infiniteUlt ? 100 : 0
     this.player.invuln = Math.max(this.player.invuln, 1.0)
-    this.shake = Math.max(this.shake, 15)
+    this.triggerScreenShake(8)
     this.audio.ult()
 
     const ch = CHARS[this.player.charId]
@@ -1173,6 +1416,7 @@ export class GameController {
     } else {
       this.setState('playing')
     }
+    this.persistDailyCheckpoint()
     this.emitHud()
   }
 
@@ -1184,6 +1428,7 @@ export class GameController {
     this.draftOptions = rolled.length > 0 ? rolled : this.rollDraftOptions(undefined, 3, this.currentDraftFilter)
     this.audio.vinylSlide()
     this.hooks.onOpenDraft(this.draftOptions, this.draftRerolls, this.draftBanishes)
+    this.persistDailyCheckpoint()
     this.emitHud()
     return true
   }
@@ -1203,6 +1448,7 @@ export class GameController {
     }
     this.audio.pedalClick()
     this.hooks.onOpenDraft(this.draftOptions, this.draftRerolls, this.draftBanishes)
+    this.persistDailyCheckpoint()
     this.emitHud()
     return true
   }
@@ -1221,6 +1467,7 @@ export class GameController {
     }
     this.setState('draft')
     this.hooks.onOpenDraft(this.draftOptions, this.draftRerolls, this.draftBanishes)
+    this.persistDailyCheckpoint()
   }
 
   private getSynergyCounts(): Record<SynergyTag, number> {
@@ -1279,12 +1526,12 @@ export class GameController {
     return Math.max(0.05, weight)
   }
 
-  private pickWeighted<T>(items: Array<{ item: T; weight: number }>): T | null {
+  private pickWeighted<T>(items: Array<{ item: T; weight: number }>, rng: SeededRng): T | null {
     if (items.length === 0) return null
     let total = 0
     for (const entry of items) total += entry.weight
-    if (total <= 0) return items[Math.floor(Math.random() * items.length)].item
-    let r = Math.random() * total
+    if (total <= 0) return items[Math.floor(rng.next() * items.length)].item
+    let r = rng.next() * total
     for (const entry of items) {
       r -= entry.weight
       if (r <= 0) return entry.item
@@ -1293,15 +1540,27 @@ export class GameController {
   }
 
   private rollDraftOptions(excludeIds?: Set<string>, count = 3, filter: 'any' | 'weapon' | 'boon' = 'any'): DraftOption[] {
+    // 每日显式走独立 draft 流；普通局用非确定性适配器。这里不再替换 Math.random。
+    const rng = this.dailyStreams?.draft ?? createNativeRng()
+    return this.rollDraftOptionsRaw(excludeIds, count, filter, rng)
+  }
+
+  /** 显式 RNG 抽牌：重投、排除后的补位与常规三选一全走同一传入流，绝不回退到原生随机。 */
+  private rollDraftOptionsRaw(
+    excludeIds: Set<string> | undefined,
+    count: number,
+    filter: 'any' | 'weapon' | 'boon',
+    rng: SeededRng = this.dailyStreams?.draft ?? createNativeRng()
+  ): DraftOption[] {
     const candidates: Array<{ item: DraftOption; weight: number }> = []
-    const canAddNewWeapon = this.relics.length < LIMITS.MAX_RELIC_SLOTS && !this.pacts.has('pact_lone_star')
+    const canAddNewWeapon = this.relics.length < this.getMaxWeaponSlots() && !this.pacts.has('pact_lone_star')
     const synCounts = this.getSynergyCounts()
     const ownedBoonCount = Object.values(this.boons).filter((v) => v > 0).length
-    const canAddNewBoon = ownedBoonCount < LIMITS.MAX_BOON_SLOTS
+    const canAddNewBoon = ownedBoonCount < this.getMaxBoonSlots()
 
     if (filter !== 'boon') {
       for (const w of WEAPONS) {
-        if (!isWeaponAvailableForRun(w)) continue
+        if (!isWeaponAvailableForRun(w, Boolean(this.daily))) continue
         if (this.banishedIds.has(w.id)) continue
         const curLv = this.relicLevels[w.id] || 0
         if (curLv >= LIMITS.MAX_WEAPON_LV) continue
@@ -1317,7 +1576,9 @@ export class GameController {
             rarity: w.rarity,
             rarityLabel: nextLv === 8 ? '终极超武' : nextLv === 4 ? '中阶觉醒' : curLv === 0 ? '新武装' : `${nextLv} 级`,
             catLabel: w.category,
-            desc: w.lvDesc[nextLv - 1],
+            desc: curLv > 0
+              ? `Lv.${curLv} → Lv.${nextLv} · ${w.lvDesc[nextLv - 1]}`
+              : w.lvDesc[nextLv - 1],
             tags: w.tags,
             nextLv,
             hookBadge
@@ -1330,6 +1591,16 @@ export class GameController {
     // 三层动态祝福池（严格遵守 8 槽位上限与每项 Lv.10 等级上限，降权广域扩增/武装超频/暴击狂想）
     if (filter !== 'weapon') {
       const activeBoonPool = buildRunBoonPool(this.chapterId, this.runThemePacks)
+      const capCtx = {
+        // getPickupRange() 对外返回四舍五入后的整数；封顶判断要补回 ±0.5 的取整误差。
+        // 这里保留真实比例、不先钳到 PICKUP_BONUS_CAP：isAtGlobalCap 用「封顶值 + epsilon」判断，
+        // 先钳制会让它永远达不到阈值；同时 86×1.4=120.4 被显示为 120 时也能正确识别为已封顶。
+        pickupPct: Math.max(0, ((this.getPickupRange() + 0.5) / 86) - 1),
+        regenStacks: this.boons.regen || 0,
+        sizeMul: this.getWeaponSizeMul(),
+        weaponRate: this.getWeaponRateMul(),
+        heavyReduction: heavyFrameReduction(this.boons.b_heavy_frame || 0)
+      }
       for (const b of activeBoonPool) {
         if (this.banishedIds.has(b.id)) continue
         const curStacks = this.boons[b.id] || 0
@@ -1337,6 +1608,7 @@ export class GameController {
         if (curStacks === 0 && !canAddNewBoon) continue
         if (b.maxStacks && curStacks >= b.maxStacks) continue
         if (b.id === 'regen' && curStacks >= LIMITS.MAX_REGEN_STACKS) continue
+        if (isAtGlobalCap(b.id, curStacks, capCtx)) continue
         let weight = b.id === 'regen' ? 0.32 : b.layer === 'theme' ? 1.08 : b.layer === 'chapter' ? 1.02 : 1.0
         if (b.id === 'weapon_size' || b.id === 'weapon_cd' || b.id === 'crit') {
           weight *= 0.42
@@ -1353,7 +1625,7 @@ export class GameController {
             rarity: b.rarity,
             rarityLabel: curStacks > 0 ? `Lv.${curStacks + 1}` : RARITY_LABEL[b.rarity],
             catLabel: layerLabel,
-            desc: b.desc,
+            desc: this.getBoonUpgradeDesc(b.id, curStacks, b.desc),
             nextLv: curStacks + 1,
             hookBadge: b.rarity === 'legendary' ? '稀有异象核心' : undefined
           },
@@ -1368,13 +1640,13 @@ export class GameController {
     let tries = 0
     while (picked.length < count && tries < LIMITS.MAX_RETRY_GUARD && candidates.length > 0) {
       tries++
-      const preferWeapon = count === 3 && picked.length === 0 && Math.random() < weaponPrefChance
+      const preferWeapon = count === 3 && picked.length === 0 && rng.next() < weaponPrefChance
       const pool = preferWeapon
         ? candidates.filter((c) => c.item.kind === 'weapon' && !usedIds.has(c.item.id))
         : candidates.filter((c) => !usedIds.has(c.item.id))
       const src = pool.length > 0 ? pool : candidates.filter((c) => !usedIds.has(c.item.id))
       if (src.length === 0) break
-      const item = this.pickWeighted(src)
+      const item = this.pickWeighted(src, rng)
       if (!item) break
       usedIds.add(item.id)
       picked.push(item)
@@ -1405,7 +1677,7 @@ export class GameController {
     // 若是新武装且槽位已满或孤星独行锁槽
     if (item.kind === 'weapon') {
       const curLv = this.relicLevels[item.id] || 0
-      if (curLv === 0 && (this.relics.length >= LIMITS.MAX_RELIC_SLOTS || this.pacts.has('pact_lone_star'))) return false
+      if (curLv === 0 && (this.relics.length >= this.getMaxWeaponSlots() || this.pacts.has('pact_lone_star'))) return false
       if (curLv >= LIMITS.MAX_WEAPON_LV) return false
       this.addOrUpgradeWeapon(item.id)
     } else if (item.kind === 'gear') {
@@ -1486,11 +1758,20 @@ export class GameController {
 
   getShopRefreshCost(): number {
     const stagePriceMul = getShopPriceMul(this.stageNum)
-    if (debugState.flags.noShopRefreshScaling) return Math.round(15 * stagePriceMul)
-    return Math.round(15 * stagePriceMul * Math.pow(1.5, this.shopRefreshCount))
+    const loneMul = this.pacts.has('pact_lone_star') ? 1.25 : 1
+    if (this.dailyRuleId === 'all_in' && this.shopRefreshCount === 0) return 0
+    if (debugState.flags.noShopRefreshScaling) return Math.round(15 * stagePriceMul * loneMul)
+    return Math.round(15 * stagePriceMul * Math.pow(1.5, this.shopRefreshCount) * loneMul)
   }
 
   private rollShopItems(preserveLocked: boolean): void {
+    // 每日生成、刷新、契约店都显式消费同一条 shop 流；不再依赖 withDailyRng 的海绵补丁。
+    const rng = this.dailyStreams?.shop ?? createNativeRng()
+    this.rollShopItemsRaw(preserveLocked, rng)
+  }
+
+  /** 显式 RNG 生成货架；保留锁定格时，仅未锁格消费随机流。 */
+  private rollShopItemsRaw(preserveLocked: boolean, rng: SeededRng = this.dailyStreams?.shop ?? createNativeRng()): void {
     const next: (ShopItemState | null)[] = [null, null, null, null]
     const usedIds = new Set<string>()
     // 商店关卡高斜率物价系数 + 本间刷新双涨：1.18^n
@@ -1498,10 +1779,11 @@ export class GameController {
     const refreshPriceMul = debugState.flags.noShopRefreshScaling ? 1 : Math.pow(1.18, this.shopRefreshCount)
     const priceScale = stagePriceMul * refreshPriceMul
     const synCounts = this.getSynergyCounts()
-    const canNewWeapon = this.relics.length < LIMITS.MAX_RELIC_SLOTS && !this.pacts.has('pact_lone_star')
+    const canNewWeapon = this.relics.length < this.getMaxWeaponSlots() && !this.pacts.has('pact_lone_star')
     let hasHealSupply = false
+    const shopSlots = this.pacts.has('pact_blind_fury') ? 3 : 4
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < shopSlots; i++) {
       const mem = preserveLocked ? this.shopItems[i] : this.shopLockedMemory[i]
       if (mem && mem.locked && !mem.sold) {
         if (mem.kind === 'weapon') {
@@ -1520,9 +1802,9 @@ export class GameController {
     if (this.isPactShop) {
       let pactCount = next.filter((it) => it && it.kind === 'pact').length
       const availPacts = PACT_CARDS.filter((pc) => !this.pacts.has(pc.id) && !usedIds.has(pc.id))
-      for (let i = 0; i < 4 && pactCount < 2 && availPacts.length > 0; i++) {
+      for (let i = 0; i < shopSlots && pactCount < 2 && availPacts.length > 0; i++) {
         if (next[i]) continue
-        const pickIdx = Math.floor(Math.random() * availPacts.length)
+        const pickIdx = Math.floor(rng.next() * availPacts.length)
         const pc = availPacts.splice(pickIdx, 1)[0]
         next[i] = {
           kind: 'pact',
@@ -1543,17 +1825,17 @@ export class GameController {
       }
     }
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < shopSlots; i++) {
       if (next[i]) continue
       let item: ShopItemState | null = null
       let tries = 0
       while (!item && tries < LIMITS.MAX_RETRY_GUARD) {
         tries++
-        const roll = Math.random()
+        const roll = rng.next()
         if (i === 0 || roll < 0.44) {
           // 武装卡：严格遵守 6 槽上限与孤星独行锁槽，按稀有度拉开基础价差 (蓝 45 / 紫 75 / 金 125)
           const avail = WEAPONS.filter((w) => {
-            if (!isWeaponAvailableForRun(w)) return false
+            if (!isWeaponAvailableForRun(w, Boolean(this.daily))) return false
             const lv = this.relicLevels[w.id] || 0
             if (lv >= LIMITS.MAX_WEAPON_LV) return false
             if (lv === 0 && !canNewWeapon) return false
@@ -1564,7 +1846,7 @@ export class GameController {
               item: w,
               weight: this.getWeaponRollWeight(w, this.relicLevels[w.id] || 0, synCounts)
             }))
-            const w = this.pickWeighted(weighted)
+            const w = this.pickWeighted(weighted, rng)
             if (w) {
               const lv = this.relicLevels[w.id] || 0
               const base = w.rarity === 'legendary' ? 125 : w.rarity === 'epic' ? 75 : 45
@@ -1578,7 +1860,7 @@ export class GameController {
                 desc: w.lvDesc[lv],
                 tags: [...w.tags],
                 hookBadge: this.computeWeaponHookBadge(w, lv, synCounts),
-                price: Math.round((base + lv * 14) * priceScale),
+                price: Math.round((base + lv * 14) * priceScale * (this.dailyRuleId === 'minimalist' && lv > 0 ? 0.70 : 1)),
                 sold: false,
                 locked: false
               }
@@ -1588,7 +1870,7 @@ export class GameController {
           // 器材卡
           const avail = GEAR_CARDS.filter((g) => !usedIds.has(g.id))
           if (avail.length > 0) {
-            const g = avail[Math.floor(Math.random() * avail.length)]
+            const g = avail[Math.floor(rng.next() * avail.length)]
             item = {
               kind: 'gear',
               id: g.id,
@@ -1612,7 +1894,7 @@ export class GameController {
             return true
           })
           if (avail.length > 0) {
-            const s = avail[Math.floor(Math.random() * avail.length)]
+            const s = avail[Math.floor(rng.next() * avail.length)]
             if (s.kind === 'heal' || s.kind === 'fullheal') hasHealSupply = true
             item = {
               kind: 'supply',
@@ -1635,7 +1917,7 @@ export class GameController {
       if (!item) {
         const fallbackGear =
           GEAR_CARDS.find((g) => !usedIds.has(g.id)) ||
-          GEAR_CARDS[Math.floor(Math.random() * GEAR_CARDS.length)]
+          GEAR_CARDS[Math.floor(rng.next() * GEAR_CARDS.length)]
         item = {
           kind: 'gear',
           id: fallbackGear.id,
@@ -1665,8 +1947,18 @@ export class GameController {
 
   private enterStage(stageNum: number): void {
     this.clearStageEntities()
+    const rng = this.getRng('stage')
     this.stageNum = stageNum
     this.stageDef = this.getStageTemplate(stageNum)
+    if (this.dailyRuleId === 'boss_hunt' && stageNum === 5 && !this.stageDef.bossType) {
+      this.stageDef = {
+        ...this.stageDef,
+        name: `强化首领 · ${this.stageDef.name}`,
+        isEliteWave: false,
+        bossType: 'midboss',
+        vanguardDuration: 10
+      }
+    }
     this.sceneDef = getSceneById(this.chapterId)
     this.pillars = this.stageDef.pillars
     this.gimmickZones.length = 0
@@ -1688,10 +1980,11 @@ export class GameController {
     this.feverTimer = 0
     this.shopRefreshCount = 0
     this.isPactShop = false
-    this.tideGroupIdx = Math.floor(Math.random() * 4)
-    this.tideTimer = 10 + Math.random() * 4
+    this.tideGroupIdx = Math.floor(rng.next() * 4)
+    this.tideTimer = 10 + rng.next() * 4
 
-    this.stageTimer = this.stageDef.bossType ? 0 : this.stageDef.duration || 80
+    this.endlessBossTimer = this.dailyRuleId === 'endless_outpost' ? 60 : 45
+    this.stageTimer = this.stageDef.bossType ? 0 : this.dailyRuleId === 'horde_pressure' ? 65 : this.stageDef.duration || 80
     this.vanguardTimer = this.stageDef.bossType ? this.stageDef.vanguardDuration || 12 : 0
     this.spawnCd = 0.5
     this.hazardCd = 3.2
@@ -1705,7 +1998,7 @@ export class GameController {
 
     // 双面硬币（代价商铺真赌狗）：50% 本关全伤 +50%；50% 本关承伤 +40% 且移速 -15%
     if (this.pacts.has('pact_two_coin')) {
-      this.stageCoinFlipMode = Math.random() < 0.5 ? 'dmg' : 'cursed'
+      this.stageCoinFlipMode = rng.next() < 0.5 ? 'dmg' : 'cursed'
       this.addFloatText(
         WORLD.CENTER_X,
         WORLD.CENTER_Y - 44,
@@ -1739,6 +2032,9 @@ export class GameController {
     const aegisShield = (this.boons.aegis || 0) * 22
     const charBaseShield = CHARS[this.player.charId].shield + this.talentBonuses.shieldFlat
     this.setShieldAtLeast(charBaseShield + aegisShield)
+    if (this.dailyRuleId === 'shield_bastion') {
+      this.setShieldAtLeast(Math.round(this.player.maxHp * 0.40))
+    }
     if (this.gearBonuses.nextTempShield > 0) {
       this.addShield(this.gearBonuses.nextTempShield)
       this.gearBonuses.nextTempShield = 0
@@ -1746,12 +2042,12 @@ export class GameController {
     this.clampShield()
 
     // 刷出 1~2 座可破坏过载监听音箱 + 舞台追光区
-    this.spawnStageInteractables()
+    this.spawnStageInteractables(rng)
 
     // 开场场外红叉预警一批怪（受全局同屏硬上限与潮汐方位约束）
     const initCount = Math.min(this.stageDef.initBatch, this.getMaxActiveEnemies())
     for (let i = 0; i < initCount; i++) {
-      this.queueEnemyOutsideBoundary()
+      this.queueEnemyOutsideBoundary(false, false, rng)
     }
 
     // BGM 切换 + 预热当前章节贴图
@@ -1769,11 +2065,11 @@ export class GameController {
     this.emitHud()
   }
 
-  private spawnStageInteractables(): void {
+  private spawnStageInteractables(rng: SeededRng): void {
     this.speakers = []
     const count = this.stageNum >= 4 ? 2 : 1
     for (let i = 0; i < count; i++) {
-      const pos = this.pickSafeArenaPoint(240)
+      const pos = this.pickSafeArenaPoint(240, rng)
       const hp = Math.round(115 + this.stageNum * 32)
       this.speakers.push({
         id: this.speakerIdSeq++,
@@ -1786,8 +2082,8 @@ export class GameController {
       })
     }
 
-    const fPos = this.pickSafeArenaPoint(220)
-    const ang = Math.random() * Math.PI * 2
+    const fPos = this.pickSafeArenaPoint(220, rng)
+    const ang = rng.next() * Math.PI * 2
     this.feverZone = {
       x: fPos.x,
       y: fPos.y,
@@ -1800,10 +2096,10 @@ export class GameController {
     }
   }
 
-  private pickSafeArenaPoint(minPlayerDist: number): { x: number; y: number } {
+  private pickSafeArenaPoint(minPlayerDist: number, rng: SeededRng = this.getRng('combat')): { x: number; y: number } {
     for (let t = 0; t < LIMITS.MAX_RETRY_GUARD; t++) {
-      const x = WORLD.PLAY_MIN_X + 140 + Math.random() * (WORLD.PLAY_W - 280)
-      const y = WORLD.PLAY_MIN_Y + 120 + Math.random() * (WORLD.PLAY_H - 240)
+      const x = WORLD.PLAY_MIN_X + 140 + rng.next() * (WORLD.PLAY_W - 280)
+      const y = WORLD.PLAY_MIN_Y + 120 + rng.next() * (WORLD.PLAY_H - 240)
       if (Math.hypot(x - this.player.x, y - this.player.y) < minPlayerDist) continue
       if (this.collidesPillar(x, y, 32)) continue
       return { x, y }
@@ -1814,6 +2110,10 @@ export class GameController {
   // ============ 每帧更新（主循环核心，带延迟过关防御） ============
 
   step(rawDt: number, viewW: number, viewH: number): void {
+    this.withDailyRng(() => this.stepInternal(rawDt, viewW, viewH))
+  }
+
+  private stepInternal(rawDt: number, viewW: number, viewH: number): void {
     const baseDt = Math.min(0.05, Math.max(0.001, rawDt))
     let dt = baseDt
     if (this.bulletTimeTimer > 0) {
@@ -1865,6 +2165,8 @@ export class GameController {
     if (this.comboLingerTimer > 0) this.comboLingerTimer = Math.max(0, this.comboLingerTimer - dt)
     if (this.anonDeflectCounterCd > 0) this.anonDeflectCounterCd = Math.max(0, this.anonDeflectCounterCd - dt)
     if (this.starbladeSplitCd > 0) this.starbladeSplitCd = Math.max(0, this.starbladeSplitCd - dt)
+    if (this.thornReboundCd > 0) this.thornReboundCd = Math.max(0, this.thornReboundCd - dt)
+    if (this.shakeBlockTimer > 0) this.shakeBlockTimer = Math.max(0, this.shakeBlockTimer - dt)
 
     // 1. 重建空间哈希网格（O(N) 碰撞基石）
     this.enemyGrid.rebuild(this.enemies)
@@ -1878,11 +2180,52 @@ export class GameController {
     this.updatePlayer(dt)
 
     if (this.stagePhase === 'combat') {
-      this.updateStageTimersAndSpawns(dt)
+      this.withDailyRng(() => this.updateStageTimersAndSpawns(dt), 'spawn')
       this.updateChapterGimmick(dt)
       this.updateInteractables(dt)
       this.updatePlayerCombat(dt)
       this.updateAutonomousWeapons(dt)
+      for (let i = this.pendingBloodWaves.length - 1; i >= 0; i--) {
+        const w = this.pendingBloodWaves[i]
+        w.delay -= dt
+        if (w.delay <= 0) {
+          this.blasts.push({ x: w.x, y: w.y, r: w.radius, color: 0xf43f5e, life: 0.36, maxLife: 0.36, rune: true })
+          this.hitBloodWave(w.x, w.y, w.radius, w.dmg, 'crimson_core', false)
+          this.pendingBloodWaves.splice(i, 1)
+        }
+      }
+      if (this.pacts.has('pact_burn_life')) {
+        this.burnLifeTimer += dt
+        if (this.burnLifeTimer >= 8) {
+          this.burnLifeTimer = 0
+          const drain = Math.min(this.player.hp - 1, Math.floor(this.player.hp * 0.04))
+          if (drain > 0) {
+            this.player.hp -= drain
+            this.addFloatText(this.player.x, this.player.y - 28, `折寿 -${drain}`, 0xf43f5e, 0.95)
+          }
+        }
+      }
+      if (this.stageNum >= 21 || this.dailyRuleId === 'endless_outpost') {
+        this.endlessBossTimer -= dt
+        if (this.endlessBossTimer <= 0) {
+          this.endlessBossTimer = this.dailyRuleId === 'endless_outpost' ? 60 : 45
+          this.gimmickZones.push({ x: WORLD.CENTER_X, y: WORLD.CENTER_Y, r: 190, color: 0xf43f5e, kind: 'endless_boss_warning', life: 2, maxLife: 2 })
+          this.hooks.onBanner('高危异界首领正在降临！', '无尽裂隙 · 强化首领空降', 'boss')
+          const boss = this.spawnEnemyAt('void_seraph', WORLD.CENTER_X, WORLD.CENTER_Y - 120, true, false, true)
+          if (boss) {
+            boss.hp = Math.round(boss.hp * 1.45)
+            boss.maxHp = boss.hp
+            if (this.dailyRuleId === 'endless_outpost') {
+              // 每日空降首领只是限时增援：不能顶掉本关真正的首领，也不能击杀即过关
+              boss.isOutpostBoss = true
+            } else {
+              this.bossEntity = boss
+            }
+          }
+        }
+      } else {
+        this.endlessBossTimer = 45
+      }
       this.updateSynergyTickers(dt)
       this.updateEnemies(dt)
       this.updateProjectiles(dt)
@@ -1921,8 +2264,8 @@ export class GameController {
       const nextMeta = meta.nextChapterId ? getStageMeta(meta.nextChapterId) : undefined
       const nextChLabel = nextMeta ? `第 ${nextMeta.index} 幕 · ${nextMeta.name}` : undefined
       const unlockHeroName = meta.unlockHeroId ? CHARS[meta.unlockHeroId]?.name : undefined
-      const allowChapterClearUnlock = this.mode === 'normal' && this.stageNum === 15 && !debugState.isDebugRun
-      const newlyUnlocked = debugState.isDebugRun
+      const allowChapterClearUnlock = this.mode === 'normal' && this.stageNum === 15 && !debugState.isDebugRun && !this.daily
+      const newlyUnlocked = debugState.isDebugRun || this.daily
         ? []
         : progression.recordStageReached(
             this.chapterId,
@@ -1934,11 +2277,11 @@ export class GameController {
             unlockHeroName,
             allowChapterClearUnlock
           )
-      if (this.stageNum === 15 && this.mode === 'normal') {
+      if (this.stageNum === 15 && this.mode === 'normal' && !this.daily) {
         this.persistSave(true)
         this.setState('milestone')
         this.hooks.onOpenMilestone(15, this.score, this.kills, meta.name, newlyUnlocked)
-      } else if (this.stageNum === 20 && this.mode === 'hard') {
+      } else if (this.stageNum === 20 && this.mode === 'hard' && !this.daily) {
         this.persistSave(true)
         this.setState('milestone')
         this.hooks.onOpenMilestone(20, this.score, this.kills, meta.name, [])
@@ -1982,7 +2325,7 @@ export class GameController {
     // 异界代价商铺概率：常规 20%，第 5 / 10 关及无尽每 5 关 35%
     const pactChance = this.stageNum === 5 || this.stageNum === 10 || (this.stageNum > 15 && this.stageNum % 5 === 0) ? 0.35 : 0.20
     const hasUnboughtPact = PACT_CARDS.some((pc) => !this.pacts.has(pc.id))
-    this.isPactShop = hasUnboughtPact && (forcePact !== undefined ? forcePact : Math.random() < pactChance)
+    this.isPactShop = hasUnboughtPact && (forcePact !== undefined ? forcePact : this.dailyRuleId === 'red_market' ? true : Math.random() < pactChance)
 
     this.shopEntity = {
       x: WORLD.CENTER_X,
@@ -1995,7 +2338,7 @@ export class GameController {
     }
     // 进入新一关商店时重置单间阶梯刷新计数，并发放过关固定赏金 (10 + stageNum * 2)
     this.shopRefreshCount = 0
-    const appearanceFee = 10 + this.stageNum * 2
+    const appearanceFee = Math.round((10 + this.stageNum * 2) * earlyStageGoldMul(this.stageNum, this.mode))
     this.gold += appearanceFee
     this.rollShopItems(false)
     this.audio.setBgmScene('shop')
@@ -2017,7 +2360,7 @@ export class GameController {
       if (se.dropY >= 0) {
         se.landed = true
         se.bounceScaleY = 0.72
-        this.shake = 8
+        // 商店落地仅保留粒子反馈，不再触发震屏
         this.addParticles(se.x, se.y + 12, 0xf59e0b, 16, 170)
       }
     } else if (se.bounceScaleY < 1) {
@@ -2036,7 +2379,7 @@ export class GameController {
     this.stagePhase = 'clearing'
     this.clearWaveTimer = 1.15
     this.clearWave = { x: this.player.x, y: this.player.y, r: 40, life: 1.1, maxLife: 1.1 }
-    this.shake = 12
+    // 过关清场不再地震；高价值反馈由通关横幅承担
     this.audio.stageClear()
 
     // 过关立即清空敌群、弹幕与未捡掉落物（硬核捡取机制）
@@ -2050,6 +2393,11 @@ export class GameController {
     this.bossEntity = null
 
     // 过关微幅整备回血（12% 最大生命）+ 过关星辉结晶奖励（严格受 isDebugRun 隔离）
+    const emberGain = eternalEmberGain(this.boons.b_eternal_ember || 0)
+    if (emberGain > 0) {
+      this.player.maxHp += emberGain
+      this.player.hp += emberGain
+    }
     const healAmt = Math.max(8, Math.round(this.player.maxHp * 0.12))
     this.healPlayer(healAmt, true)
     const chMeta = getStageMeta(this.chapterId)
@@ -2283,23 +2631,31 @@ export class GameController {
     }
   }
 
-  private triggerMicroImpact(tier: 'light' | 'heavy', dirX = 0, dirY = 0): void {
+  setScreenShakeEnabled(enabled: boolean): void {
+    this.screenShakeEnabled = enabled
+    if (!enabled) {
+      this.shake = 0
+      this.camKickX = 0
+      this.camKickY = 0
+    }
+  }
+
+  /** 高价值震动：0.4s 全局节流，最终屏幕偏移最多 ±4px（硬上限 5px 内），不打断命中顿帧。 */
+  private triggerScreenShake(amplitude: number): boolean {
+    if (!this.screenShakeEnabled || this.state !== 'playing' || this.shakeBlockTimer > 0) return false
+    this.shakeBlockTimer = 0.4
+    this.shake = Math.max(this.shake, Math.min(8, Math.max(0, amplitude)))
+    return true
+  }
+
+  private triggerMicroImpact(tier: 'light' | 'heavy', _dirX = 0, _dirY = 0): void {
     if (this.state !== 'playing') return
-    const len = Math.hypot(dirX, dirY)
-    const nx = len > 0.01 ? dirX / len : (Math.random() - 0.5) * 2
-    const ny = len > 0.01 ? dirY / len : (Math.random() - 0.5) * 2
     if (tier === 'heavy') {
-      this.shake = Math.max(this.shake, 10)
-      this.camKickX = nx * 13
-      this.camKickY = ny * 13
       if (this.hitstopCd <= 0) {
         this.hitstop = Math.max(this.hitstop, 0.05)
         this.hitstopCd = 0.36
       }
     } else {
-      this.shake = Math.max(this.shake, 4.5)
-      this.camKickX = nx * 8
-      this.camKickY = ny * 8
       if (this.hitstopCd <= 0) {
         this.hitstop = Math.max(this.hitstop, 0.03)
         this.hitstopCd = 0.22
@@ -3325,6 +3681,100 @@ export class GameController {
     } else if (this.orbitSwords.length > 0) {
       this.orbitSwords.length = 0
     }
+
+    // V3 血牛流：血晶荆棘环 / 赤星生命核，面板最大生命越高越痛。
+    const thornLv = this.relicLevels.vital_thorns || 0
+    if (thornLv > 0) {
+      this.vitalThornCd -= dt
+      if (this.vitalThornCd <= 0) {
+        const cycle = this.clampWeaponCd((0.82 - Math.min(0.36, thornLv * 0.045)) / rateMul)
+        this.vitalThornCd = cycle
+        const count = thornLv >= 7 ? 7 : thornLv >= 4 ? 5 : 3
+        const dmg = vitalThornDamage(p.maxHp, thornLv, this.pacts.has('pact_blood_oath')) * this.getWeaponDmgMul('pulse', 'aegis')
+        for (let i = 0; i < count; i++) {
+          const ang = this.elapsed * (2.2 + thornLv * 0.12) + (Math.PI * 2 * i) / count
+          this.spawnPlayerProjectile({
+            kind: 'vital_thorns', x: p.x + Math.cos(ang) * 54 * sizeMul, y: p.y + Math.sin(ang) * 54 * sizeMul,
+            vx: Math.cos(ang + 1.2) * 170, vy: Math.sin(ang + 1.2) * 170, r: (17 + thornLv) * Math.min(1.8, sizeMul),
+            color: 0xe11d48, dmg, source: 'vital_thorns', life: 0.9, pierce: thornLv >= 4 ? 4 : 2,
+            isCrit: false, knockback: (thornLv >= 4 ? 170 : 90) * kbMul, spriteKey: 'vital_thorns', weaponLv: thornLv,
+            visualScale: Math.min(2.0, 0.78 + sizeMul * 0.28)
+          })
+        }
+      }
+    }
+    const coreLv = this.relicLevels.crimson_core || 0
+    if (coreLv > 0) {
+      this.crimsonCoreCd -= dt
+      if (this.crimsonCoreCd <= 0) {
+        this.crimsonCoreCd = this.clampWeaponCd((2.25 - Math.min(1.0, coreLv * 0.12)) / rateMul)
+        this.castCrimsonCore(coreLv, false)
+      }
+      if (coreLv >= 8 && this.crimsonCoreNovaCharge >= p.maxHp * 2.2) {
+        this.crimsonCoreNovaCharge = 0
+        this.castCrimsonCore(coreLv, true)
+      }
+    }
+  }
+
+  private castCrimsonCore(lv: number, nova: boolean): void {
+    const p = this.player
+    const profile = crimsonCoreProfile(p.maxHp, lv, this.getWeaponSizeMul(), this.pacts.has('pact_blood_oath'))
+    const mul = this.getWeaponDmgMul('pulse', 'aegis') * (nova ? 2.15 : 1)
+    const radius = Math.min(560, (nova ? 270 : 152) * profile.radiusMul)
+    const color = nova ? 0xfbbf24 : 0xf43f5e
+    this.blasts.push({ x: p.x, y: p.y, r: radius, color, life: 0.42, maxLife: 0.42, rune: true })
+    this.hitBloodWave(p.x, p.y, radius, profile.damage * mul, 'crimson_core', nova)
+    if (lv >= 4 && !nova) {
+      this.pendingBloodWaves.push({ x: p.x, y: p.y, delay: 0.34, radius: radius * 1.28, dmg: profile.damage * mul * 0.65 })
+    }
+    for (let i = 0; i < (nova ? 8 : 4); i++) {
+      const a = Math.PI * 2 * i / (nova ? 8 : 4)
+      this.spawnPlayerProjectile({
+        kind: 'crimson_core', x: p.x, y: p.y, vx: Math.cos(a) * 300, vy: Math.sin(a) * 300,
+        r: 16 * Math.min(1.8, profile.radiusMul), color, dmg: profile.damage * mul * 0.35, source: 'crimson_core',
+        life: 0.32, pierce: 99, isCrit: false, knockback: 160 * this.getKnockbackMul(), spriteKey: 'crimson_core',
+        weaponLv: lv, visualScale: Math.min(1.9, 0.65 + profile.radiusMul * 0.35)
+      })
+    }
+  }
+
+  private hitBloodWave(x: number, y: number, radius: number, dmg: number, source: string, heavy: boolean): void {
+    for (const e of this.enemyGrid.query(x, y, radius)) {
+      if (e.hp <= 0) continue
+      if (Math.hypot(e.x - x, e.y - y) <= radius + e.r) {
+        this.damageEnemy(e, dmg, source, Math.random() < this.getCritChance(), (heavy ? 360 : 180) * this.getKnockbackMul(), true)
+      }
+    }
+  }
+
+  /** 受击/格挡时统一触发的血牛反制：厚甲荆棘、Lv.8 猩红荆棘冠、Lv.8 赤星核爆。 */
+  private triggerBloodRebuild(_hitDamage: number): void {
+    if (this.thornReboundCd > 0) return
+    this.thornReboundCd = 1.2
+    const p = this.player
+    const oath = this.pacts.has('pact_blood_oath')
+    const reboundLv = this.boons.b_thorn_rebound || 0
+    const thornLv = this.relicLevels.vital_thorns || 0
+    if (reboundLv > 0) {
+      const r = 145 + Math.min(65, p.maxHp * 0.12)
+      this.blasts.push({ x: p.x, y: p.y, r, color: 0xe11d48, life: 0.32, maxLife: 0.32 })
+      this.hitBloodWave(p.x, p.y, r, thornReboundDamage(p.maxHp, reboundLv, oath), 'b_thorn_rebound', true)
+    }
+    if (thornLv > 0) {
+      // 受击/格挡立即向四周爆射血晶刺；Lv.4 扩圈强击退，Lv.8 进化为猩红荆棘冠超新星。
+      const count = thornLv >= 8 ? 18 : thornLv >= 4 ? 10 : 6
+      const dmg = vitalThornDamage(p.maxHp, thornLv, oath) * this.getWeaponDmgMul('pulse', 'aegis') * (thornLv >= 8 ? 1.6 : thornLv >= 4 ? 0.8 : 0.55)
+      for (let i = 0; i < count; i++) {
+        const a = Math.PI * 2 * i / count
+        this.spawnPlayerProjectile({
+          kind: 'vital_thorns', x: p.x, y: p.y, vx: Math.cos(a) * 460, vy: Math.sin(a) * 460, r: 16,
+          color: 0xe11d48, dmg, source: 'vital_thorns', life: 0.46, pierce: 3, isCrit: false,
+          knockback: 130 * this.getKnockbackMul(), spriteKey: 'vital_thorns', weaponLv: thornLv, visualScale: 0.82
+        })
+      }
+      this.blasts.push({ x: p.x, y: p.y, r: thornLv >= 8 ? 210 : 130, color: 0xff1744, life: 0.36, maxLife: 0.36 })
+    }
   }
 
   private fireChainLightning(
@@ -3574,7 +4024,9 @@ export class GameController {
         if (dp <= z.r + 12 || hitByProj) {
           this.gimmickZones.splice(i, 1)
           this.addFeverGauge(12)
-          this.pickups.push({ type: 'heart', x: z.x, y: z.y, val: 18 })
+          if (this.dailyRuleId !== 'shield_bastion') {
+            this.pickups.push({ type: 'heart', x: z.x, y: z.y, val: 18 })
+          }
           this.addParticles(z.x, z.y, 0x34d399, 12, 130)
           this.addFloatText(z.x, z.y - 18, '治愈晶花绽放！', 0x34d399, 1.0)
         }
@@ -3623,7 +4075,7 @@ export class GameController {
       }
       case 'healing_bloom': {
         this.gimmickCd = 13.5
-        if (this.gimmickZones.length < 2) {
+        if (this.dailyRuleId !== 'shield_bastion' && this.gimmickZones.length < 2) {
           const pt = this.pickSafeArenaPoint(220)
           this.gimmickZones.push({ x: pt.x, y: pt.y, r: 30, color: 0x34d399, kind: 'healing_bloom', life: 12.0, maxLife: 12.0 })
         }
@@ -3743,7 +4195,7 @@ export class GameController {
     if (sp.hp <= 0) {
       this.speakers.splice(index, 1)
       this.audio.speakerBoom()
-      this.shake = Math.max(this.shake, 13)
+      // 常规喇叭怪爆炸不触发震屏
       const blastR = 265
       this.blasts.push({ x: sp.x, y: sp.y, r: blastR, color: 0xf59e0b, life: 0.45, maxLife: 0.45 })
       this.addParticles(sp.x, sp.y, 0xfbbf24, 20, 210)
@@ -3758,8 +4210,10 @@ export class GameController {
           this.damageEnemy(e, boomDmg, 'primary', true, 260)
         }
       }
-      // 必掉 1 个急救小血包
-      this.pickups.push({ type: 'heart', x: sp.x, y: sp.y, val: 18 })
+      // 必掉 1 个急救小血包（每日法则「护盾壁垒」期间场上不掉落血包）
+      if (this.dailyRuleId !== 'shield_bastion') {
+        this.pickups.push({ type: 'heart', x: sp.x, y: sp.y, val: 18 })
+      }
     }
   }
 
@@ -3833,7 +4287,7 @@ export class GameController {
     if (!debugState.flags.pauseAutoSpawn) {
       this.spawnCd -= dt
       const hardCap = this.getMaxActiveEnemies()
-      const pactDensityMul = this.pacts.has('pact_horde_fuse') ? 1.25 : 1.0
+      const pactDensityMul = this.pacts.has('pact_horde_fuse') ? 1.32 : 1.0
       const phaseDensityMul = inFinal20s ? 1.15 : 1.0
       const s = this.stageNum
       const channelRateMul =
@@ -3842,7 +4296,8 @@ export class GameController {
           : s >= 16 || this.mode === 'hard'
             ? 1.45 * Math.pow(1.15, Math.max(0, s - 16))
             : 1.0
-      const hardMul = channelRateMul * pactDensityMul * phaseDensityMul
+      const dailyDensityMul = this.dailyRuleId === 'horde_pressure' ? 1.30 : 1.0
+      const hardMul = channelRateMul * pactDensityMul * phaseDensityMul * dailyDensityMul
       const desiredMaxAlive = Math.round(this.stageDef.maxAlive * hardMul)
       const maxAlive = Math.min(hardCap, desiredMaxAlive)
       const currentLoad = this.enemies.length + this.spawnRifts.length
@@ -3871,7 +4326,8 @@ export class GameController {
               overflowEliteBonus +
               deepEliteBonus
           )
-          if (queuedElites < 4 && (debugState.flags.forceElite || Math.random() < eliteRoll)) {
+          const dailyEliteRoll = this.dailyRuleId === 'double_elite' ? Math.min(0.9, eliteRoll * 2) : eliteRoll
+          if (queuedElites < 4 && (debugState.flags.forceElite || Math.random() < dailyEliteRoll)) {
             this.queueEnemyOutsideBoundary(true)
           }
         }
@@ -3908,7 +4364,7 @@ export class GameController {
     return isMobileViewport ? LIMITS.MAX_ACTIVE_ENEMIES_MOBILE : LIMITS.MAX_ACTIVE_ENEMIES_DESKTOP
   }
 
-  private rollIsElite(type: EnemyType, isBoss: boolean): boolean {
+  private rollIsElite(type: EnemyType, isBoss: boolean, rng: SeededRng = this.getRng('spawn')): boolean {
     const canElite =
       !isBoss &&
       type !== 'boss' &&
@@ -3925,8 +4381,10 @@ export class GameController {
         ? Math.min(0.09, 0.06 + (this.stageNum - 11) * 0.006)
         : Math.min(0.055, 0.025 + (this.stageNum - 1) * 0.003)
     const deepEliteAdd = this.stageNum >= 21 ? 0.20 : this.stageNum >= 16 ? 0.15 : 0
-    const eliteChance = Math.min(0.48, baseElite + chMeta.eliteRateAdd + deepEliteAdd)
-    return debugState.flags.forceElite || Math.random() < eliteChance
+    const doomAdd = this.pacts.has('pact_doom_wheel') ? 0.20 : 0
+    const rawEliteChance = baseElite + chMeta.eliteRateAdd + deepEliteAdd + doomAdd
+    const eliteChance = Math.min(0.68, this.dailyRuleId === 'double_elite' ? rawEliteChance * 2 : rawEliteChance)
+    return debugState.flags.forceElite || rng.next() < eliteChance
   }
 
   private recycleFarthestEnemiesToFrontFlank(maxCount: number): void {
@@ -4006,7 +4464,7 @@ export class GameController {
     return cnt
   }
 
-  private queueEnemyOutsideBoundary(forceElite = false, preferAdvanced = false): void {
+  private queueEnemyOutsideBoundary(forceElite = false, preferAdvanced = false, rng: SeededRng = this.getRng('spawn')): void {
     // 1. 远程池仅在第 6 关起解锁，总权重严格 <= 5%（4.5% 概率）且受单屏远程怪硬上限约束（3~4 只 / 高关 <= 6 只）
     const rangedPool = this.stageDef.rangedPool
     const canSpawnRanged =
@@ -4014,19 +4472,19 @@ export class GameController {
       rangedPool.length > 0 &&
       this.stageDef.maxRangedAlive > 0 &&
       this.countActiveRangedEnemies() < this.stageDef.maxRangedAlive
-    const pickRanged = canSpawnRanged && Math.random() < 0.045
+    const pickRanged = canSpawnRanged && rng.next() < 0.045
 
     let type: EnemyType
     if (pickRanged) {
-      type = rangedPool[Math.floor(Math.random() * rangedPool.length)]
+      type = rangedPool[Math.floor(rng.next() * rangedPool.length)]
     } else {
       const basicPool = this.stageDef.basicPool.length > 0 ? this.stageDef.basicPool : this.stageDef.pool
       const advPool = this.stageDef.advancedPool
       if (advPool.length === 0) {
         // 第 1~3 关仅刷本章 basic 基础近战池
-        type = basicPool[Math.floor(Math.random() * basicPool.length)]
+        type = basicPool[Math.floor(rng.next() * basicPool.length)]
       } else if (preferAdvanced) {
-        type = advPool[Math.floor(Math.random() * advPool.length)]
+        type = advPool[Math.floor(rng.next() * advPool.length)]
       } else {
         // 单关三段呼吸：前 30 秒以 basic 为主（90%/10%），30~60 秒混入 advanced（65%/35%），最后 20 秒进阶占比升至 45%
         let advWeight = 0.35
@@ -4038,8 +4496,8 @@ export class GameController {
         } else {
           advWeight = 0.40
         }
-        const srcPool = Math.random() < advWeight ? advPool : basicPool
-        type = srcPool[Math.floor(Math.random() * srcPool.length)]
+        const srcPool = rng.next() < advWeight ? advPool : basicPool
+        type = srcPool[Math.floor(rng.next() * srcPool.length)]
       }
     }
 
@@ -4051,18 +4509,18 @@ export class GameController {
       [1, 3]  // 下 + 右
     ]
     const mainEdges = tideGroups[this.tideGroupIdx % tideGroups.length]
-    const isMainTide = Math.random() < 0.78
+    const isMainTide = rng.next() < 0.78
     let edge: number
     if (isMainTide) {
-      edge = mainEdges[Math.random() < 0.5 ? 0 : 1]
+      edge = mainEdges[rng.next() < 0.5 ? 0 : 1]
     } else {
       const flankEdges = [0, 1, 2, 3].filter((ed) => ed !== mainEdges[0] && ed !== mainEdges[1])
-      edge = flankEdges[Math.floor(Math.random() * flankEdges.length)]
+      edge = flankEdges[Math.floor(rng.next() * flankEdges.length)]
     }
 
-    const pad = 28 + Math.random() * 44
+    const pad = 28 + rng.next() * 44
     // 主攻潮汐按 0.25~0.75 中段偏簇分布，形成清晰阵型推进
-    const spanT = isMainTide ? 0.16 + Math.random() * 0.68 : Math.random()
+    const spanT = isMainTide ? 0.16 + rng.next() * 0.68 : rng.next()
     let x = WORLD.CENTER_X
     let y = WORLD.CENTER_Y
     if (edge === 0) {
@@ -4078,7 +4536,7 @@ export class GameController {
       x = WORLD.PLAY_MAX_X + pad
       y = WORLD.PLAY_MIN_Y + spanT * WORLD.PLAY_H
     }
-    const isElite = forceElite ? true : this.rollIsElite(type, false)
+    const isElite = forceElite ? true : this.rollIsElite(type, false, rng)
     this.spawnRifts.push({ x, y, timer: 1.0, maxTimer: 1.0, type, isElite })
   }
 
@@ -4124,11 +4582,14 @@ export class GameController {
     // 超出同屏渲染上限的刷怪配额自动折算为单怪血量加权补偿
     const hardCap = this.getMaxActiveEnemies()
     const overflowComp = this.stageDef.maxAlive > hardCap ? Math.min(1.6, 1 + ((this.stageDef.maxAlive / hardCap) - 1) * 0.35) : 1.0
-    const pactHpMul = this.pacts.has('pact_horde_fuse') ? 1.25 : 1.0
-    const hpScale = hpBase * overflowComp * pactHpMul * debugState.overrides.enemyHpMul
-    const dmgScale = dmgBase * debugState.overrides.enemyDmgMul
-    const pactSpdMul = this.pacts.has('pact_greed_prism') ? 1.18 : 1.0
-    const spdScale = (1 + Math.min(0.45, (s - 1) * 0.02)) * pactSpdMul
+    const pactHpMul = this.pacts.has('pact_horde_fuse') ? 1.32 : 1.0
+    const hardMul = hardcoreMonsterMul(s, this.mode)
+    const dailyHpMul = this.dailyRuleId === 'frenzy' ? 1.30 : 1.0
+    const hpScale = hpBase * hardMul * overflowComp * pactHpMul * dailyHpMul * debugState.overrides.enemyHpMul
+    const dmgScale = dmgBase * hardMul * debugState.overrides.enemyDmgMul
+    const pactSpdMul = this.pacts.has('pact_greed_prism') ? 1.24 : 1.0
+    const dailySpdMul = this.dailyRuleId === 'overdrive' ? 1.15 : 1.0
+    const spdScale = (1 + Math.min(0.45, (s - 1) * 0.02)) * pactSpdMul * dailySpdMul
     return { hpScale, dmgScale, spdScale }
   }
 
@@ -4148,7 +4609,8 @@ export class GameController {
       }
     }
 
-    const hp = Math.round(base.hp * hpScale * (isElite ? 2.8 : 1))
+    const dailyBossMul = this.dailyRuleId === 'boss_hunt' && isBossUnit ? 1.35 : 1
+    const hp = Math.round(base.hp * hpScale * (isElite ? 2.8 : 1) * (isBossUnit && this.pacts.has('pact_doom_wheel') ? 1.35 : 1) * dailyBossMul)
     const e = this.enemyPool.acquire()
     e.id = this.enemyIdSeq++
     e.type = type
@@ -4158,12 +4620,14 @@ export class GameController {
     e.hp = hp
     e.maxHp = hp
     e.speed = base.speed * spdScale * (isElite ? 1.06 : 1)
-    e.contactDmg = Math.round(base.contactDmg * dmgScale * (isElite ? 1.35 : 1))
+    e.contactDmg = Math.round(base.contactDmg * dmgScale * (isElite ? 1.35 : 1) * (this.dailyRuleId === 'blood_trial' ? 1.25 : 1))
     e.score = Math.round(base.score * (isElite ? 3 : 1))
     e.xp = Math.round(base.xp * (isElite ? 2.4 : 1))
     // 精英怪与首领保持明显高额金币掉落（贪婪棱镜契约使精英双倍掉金）
     const eliteGoldMul = this.pacts.has('pact_greed_prism') ? 2 : 1
-    e.gold = isBossUnit ? base.gold : isElite ? Math.max(5, base.gold * 3) * eliteGoldMul : base.gold
+    e.gold = isBossUnit
+      ? base.gold * (this.dailyRuleId === 'boss_hunt' ? 2 : 1)
+      : isElite ? Math.max(5, base.gold * 3) * eliteGoldMul : base.gold
     e.vx = 0
     e.vy = 0
     e.kbX = 0
@@ -4174,6 +4638,7 @@ export class GameController {
     e.facingLeft = x > this.player.x
     e.isElite = isElite
     e.isDummy = false
+    e.isOutpostBoss = false
     e.shielded = false
     e.slowTimer = 0
     e.stunTimer = 0
@@ -4234,6 +4699,7 @@ export class GameController {
       if (e.reverbCd > 0) e.reverbCd = Math.max(0, e.reverbCd - dt)
       if (e.armBreakTimer > 0) e.armBreakTimer = Math.max(0, e.armBreakTimer - dt)
       if (e.enrageTimer > 0) e.enrageTimer = Math.max(0, e.enrageTimer - dt)
+      if (e.riftExecCd > 0) e.riftExecCd = Math.max(0, e.riftExecCd - dt)
 
       const dx = p.x - e.x
       const dy = p.y - e.y
@@ -4494,7 +4960,7 @@ export class GameController {
       // v4 终幕首领转阶段：1.2s 高额减伤 + 重分级顿帧与方向镜头震动 + 星尘爆闪
       e.phase2DrTimer = 1.2
       this.triggerMicroImpact('heavy', this.player.x - e.x, this.player.y - e.y)
-      this.shake = 16
+      this.triggerScreenShake(8)
       const col = e.type === 'void_seraph' ? 0x60a5fa : e.type === 'pale_eclipse' ? 0xc4b5fd : 0xff1755
       this.blasts.push({ x: e.x, y: e.y, r: 240, color: col, life: 0.5, maxLife: 0.5, rune: true })
       this.addParticles(e.x, e.y, 0xfde047, 22, 220)
@@ -4637,10 +5103,13 @@ export class GameController {
       if (e.hp < e.maxHp * 0.5) e.hp = e.maxHp
     } else {
       e.hp -= dmg
-      // 地形杀「裂隙处决」：机制/力场区内低于 20% 血非首领直接斩杀
-      if (inZone && !isBossUnit && e.hp > 0 && e.hp <= e.maxHp * 0.2) {
-        e.hp = 0
-        this.addFloatText(e.x, e.y - e.r - 12, '处决！', 0xf43f5e, 1.25)
+      // V3：裂隙处决改为高额重创，不再是直接秒杀；每只怪 1.2s 内置冷却，首领仅吃 12%。
+      if (inZone && e.hp > 0 && e.riftExecCd <= 0 && e.hp < e.maxHp * 0.4) {
+        e.riftExecCd = 1.2
+        const extra = Math.round(riftExecutionDamage(e.hp, isBossUnit))
+        e.hp = Math.max(0, e.hp - extra)
+        this.damageStats[source] = (this.damageStats[source] || 0) + extra
+        this.addFloatText(e.x, e.y - e.r - 12, isBossUnit ? '裂隙重创！' : '裂隙崩裂！', 0xf43f5e, 1.25)
       }
     }
     // 受击 2 帧纯白轮廓闪光 + 后仰倾角 + 挤压回弹
@@ -4666,7 +5135,7 @@ export class GameController {
         this.pulseHitCounter = 0
         const shockR = 380 * this.getReachMul()
         this.blasts.push({ x: this.player.x, y: this.player.y, r: shockR, color: 0xa855f7, life: 0.42, maxLife: 0.42, rune: true })
-        this.shake = Math.max(this.shake, 7)
+        // 高频雷弧/武装暴击不触发震屏
         const sDmg = 52 * this.getWeaponDmgMul('pulse')
         for (const o of this.enemyGrid.query(this.player.x, this.player.y, shockR)) {
           if (o.hp > 0 && Math.hypot(o.x - this.player.x, o.y - this.player.y) <= shockR + o.r) {
@@ -4870,7 +5339,8 @@ export class GameController {
       coin.x = e.x + (Math.random() - 0.5) * 16
       coin.y = e.y + (Math.random() - 0.5) * 16
       const eliteBountyMul = e.isElite && this.boons.g_elite_bounty ? 1 + 0.25 * this.boons.g_elite_bounty : 1
-      coin.val = Math.max(1, Math.round(e.gold * eliteBountyMul))
+      const dailyGoldMul = this.dailyRuleId === 'double_elite' ? 1.35 : 1
+      coin.val = Math.max(1, Math.round(e.gold * eliteBountyMul * earlyStageGoldMul(this.stageNum, this.mode) * dailyGoldMul))
       coin.magnetized = false
       this.goldCoins.push(coin)
     }
@@ -4899,14 +5369,22 @@ export class GameController {
     const heartCount = this.pickups.filter((pk) => pk.type === 'heart').length
     const magCount = this.pickups.filter((pk) => pk.type === 'magnet').length
     const heartBonus = 1 + (this.boons.ch_bloom_ward || 0) * 0.35
-    if (e.isElite && heartCount < 3 && Math.random() < 0.20) {
+    const healthDropsAllowed = this.dailyRuleId !== 'shield_bastion'
+    if (healthDropsAllowed && e.isElite && heartCount < 3 && Math.random() < 0.20) {
       this.pickups.push({ type: 'heart', x: e.x, y: e.y, val: Math.round(18 * heartBonus) })
-    } else if (heartCount < 2 && Math.random() < (lowHp ? 0.024 : 0.009)) {
+    } else if (healthDropsAllowed && heartCount < 2 && Math.random() < (lowHp ? 0.024 : 0.009)) {
       this.pickups.push({ type: 'heart', x: e.x, y: e.y, val: Math.round(15 * heartBonus) })
     } else if (magCount < 2 && Math.random() < 0.0066) {
       // 磁铁基础掉率下调 40%，落地启动 8~14s 随机消失倒计时
       const magLife = 8 + Math.random() * 6
       this.pickups.push({ type: 'magnet', x: e.x, y: e.y, val: 1, life: magLife, maxLife: magLife })
+    }
+
+    // 每日「无尽前哨」空降的限时增援只给击杀收益，不参与本关首领结算
+    if (e.isOutpostBoss) {
+      if (this.bossEntity === e) this.bossEntity = null
+      this.enemyPool.release(e)
+      return
     }
 
     // 若为 Boss / Midboss 被击杀：第 10 章支持 void_seraph -> pale_eclipse 双首领压轴衔接
@@ -4926,6 +5404,12 @@ export class GameController {
     }
 
     this.enemyPool.release(e)
+  }
+
+  private getDamageTakenMul(): number {
+    const heavy = Math.min(BLOOD_MAX_REDUCTION, heavyFrameReduction(this.boons.b_heavy_frame || 0))
+    const glass = this.pacts.has('pact_glass_edge') ? 1.45 : 1.0
+    return (1 - heavy) * glass
   }
 
   private hurtPlayer(dmg: number, srcX: number, srcY: number): void {
@@ -4952,14 +5436,15 @@ export class GameController {
 
     this.stageTookDamage = true
     this.hurtVignette = 0.85
-    this.shake = Math.max(this.shake, 10)
+    this.triggerScreenShake(7)
     this.audio.hurt()
     p.invuln = Math.max(p.invuln, 0.65)
     p.hurtTimer = 0.25
 
-    const pactGlassMul = this.pacts.has('pact_glass_edge') ? 1.35 : 1.0
     const coinCurseMul = this.stageCoinFlipMode === 'cursed' ? 1.4 : 1.0
-    let rem = Math.max(1, Math.round(dmg * (this.heatStormTimer > 0 ? 1.25 : 1) * pactGlassMul * coinCurseMul))
+    let rem = Math.max(1, Math.round(dmg * (this.heatStormTimer > 0 ? 1.25 : 1) * this.getDamageTakenMul() * coinCurseMul))
+    this.crimsonCoreNovaCharge += rem
+    this.triggerBloodRebuild(rem)
     const hadShield = p.shield > 0
     if (p.shield > 0) {
       const absorb = Math.min(p.shield, rem)
@@ -5008,10 +5493,16 @@ export class GameController {
 
   private healPlayer(amount: number, showText: boolean): void {
     const p = this.player
-    if (amount <= 0 || p.hp >= p.maxHp) return
+    if (amount <= 0) return
+    const overflowLv = this.boons.b_overheal_shield || 0
+    if (p.hp >= p.maxHp) {
+      if (overflowLv > 0) this.addShield(overhealShield(amount, overflowLv))
+      return
+    }
     const actual = Math.min(p.maxHp - p.hp, Math.round(amount))
     if (actual <= 0) return
     p.hp += actual
+    if (overflowLv > 0 && amount > actual) this.addShield(overhealShield(amount - actual, overflowLv))
     debugState.recordHeal(actual)
     if (showText) {
       this.audio.heal()
@@ -5451,7 +5942,7 @@ export class GameController {
         bm.charge -= dt
         if (bm.charge <= 0) {
           bm.fired = true
-          if (bm.evolved) this.shake = Math.max(this.shake, 7)
+          // 首领弹幕开火不触发屏幕震动
           this.blasts.push({ x: bm.x, y: bm.y, r: bm.r, color: bm.evolved ? 0xfbbf24 : 0xff4d8d, life: 0.3, maxLife: 0.3 })
           this.pushDecal(bm.x, bm.y, bm.r * 0.9, bm.evolved ? 0xfbbf24 : 0xff4d8d, 'laser', 4.5)
           const cands = this.enemyGrid.query(bm.x, bm.y, bm.r)
@@ -5675,12 +6166,15 @@ export class GameController {
   }
 
   private triggerGameOver(victory: boolean): void {
+    if (this.daily) this.clearDailyCheckpoint()
     const dirtyRun = debugState.isDebugRun
-    if (!dirtyRun) clearRunPayload()
+    const dailyContext = this.daily
+    const dailyAttemptKind = this.dailyAttemptKind
+    if (!dirtyRun && !dailyContext) clearRunPayload()
     this.audio.stamp()
     this.audio.setBgmScene('lobby')
 
-    const isNewBest = !dirtyRun && this.score > this.bestScore
+    const isNewBest = !dirtyRun && !dailyContext && this.score > this.bestScore
     if (isNewBest) {
       this.bestScore = this.score
       try {
@@ -5695,11 +6189,11 @@ export class GameController {
     // 单局结算保底星辉结晶（受单局硬上限约束；阵亡/早退绝不触发章节解锁）
     const gradeBonus = grade === 'SSS' ? 24 : grade === 'SS' ? 16 : grade === 'S' ? 10 : 5
     const settleRaw = Math.round((this.stageNum * 2.5 + gradeBonus) * chMeta.crystalMul * (1 + this.talentBonuses.crystalBonusPct))
-    this.awardRunCrystals(settleRaw)
+    if (!dailyContext) this.awardRunCrystals(settleRaw)
     const nextMeta = chMeta.nextChapterId ? getStageMeta(chMeta.nextChapterId) : undefined
     const nextChLabel = nextMeta ? `第 ${nextMeta.index} 幕 · ${nextMeta.name}` : undefined
     const unlockHeroName = chMeta.unlockHeroId ? CHARS[chMeta.unlockHeroId]?.name : undefined
-    const newlyUnlocked = dirtyRun
+    const newlyUnlocked = dirtyRun || dailyContext
       ? []
       : progression.recordStageReached(
           this.chapterId,
@@ -5739,7 +6233,9 @@ export class GameController {
       .sort((a, b) => b.dmg - a.dmg)
       .slice(0, 6)
 
-    const highlightLine = dirtyRun
+    const highlightLine = dailyContext
+      ? `每日星音挑战 · ${dailyContext.rule.name} · ${dailyAttemptKind === 'official' ? '今日首战正式记录' : '复盘练习'}`
+      : dirtyRun
       ? '调试对局 · 本场数据不计入星音排行榜'
       : newlyUnlocked.length > 0
         ? `章节突破！已解锁 ${newlyUnlocked.join('、')}`
@@ -5775,12 +6271,23 @@ export class GameController {
       runElapsed: this.runElapsed,
       grade,
       serial: `星域档案 2026-${serialNum}`,
+      runSeed: this.runSeed,
       isDebugRun: dirtyRun,
       highlightLine,
       newlyUnlocked,
       damageBreakdown: breakdown,
       relics: this.relics.map((r) => ({ ...r })),
-      synergies: this.getActiveSynergies()
+      synergies: this.getActiveSynergies(),
+      emergences: this.getActiveEmergences().map((e) => `${e.name}（${e.desc}）`),
+      daily: dailyContext ? {
+        date: dailyContext.date,
+        seed: dailyContext.seed,
+        ruleName: dailyContext.rule.name,
+        attemptKind: dailyAttemptKind || 'practice',
+        featuredSynergies: dailyContext.featuredSynergies.map((id) => SYNERGIES[id].name),
+        runId: this.dailyRunId,
+        voidedByDebug: this.dailyVoidedByDebug
+      } : undefined
     })
   }
 
@@ -5890,7 +6397,7 @@ export class GameController {
   }
 
   private awardRunCrystals(rawAmount: number): number {
-    if (debugState.isDebugRun) return 0
+    if (debugState.isDebugRun || this.daily) return 0
     const remain = Math.max(0, this.runCrystalCap - this.runCrystalsEarned)
     if (remain <= 0) return 0
     const grant = Math.min(remain, Math.max(0, Math.floor(rawAmount)))
@@ -5908,7 +6415,37 @@ export class GameController {
     const pactLone = this.pacts.has('pact_lone_star') ? 0.35 : 0
     const clutchFury = this.boons.g_clutch_fury && this.player.hp < this.player.maxHp * 0.5 ? 0.22 * this.boons.g_clutch_fury : 0
     const goldEdge = this.boons.g_gold_edge ? Math.min(0.24, Math.floor(this.gold / 100) * 0.03 * this.boons.g_gold_edge) : 0
-    return 1 + might + this.gearBonuses.dmgBonus + starLink + coinDmg + pactLone + clutchFury + goldEdge
+    const vitalPower = vitalPowerBonus(this.player.maxHp, this.boons.b_vital_power || 0, this.pacts.has('pact_blood_oath'))
+    const blindFury = this.pacts.has('pact_blind_fury') ? 0.55 : 0
+    const dailyOutpost = this.dailyRuleId === 'endless_outpost' ? 1.20 : 1
+    return (1 + might + this.gearBonuses.dmgBonus + starLink + coinDmg + pactLone + clutchFury + goldEdge + vitalPower + blindFury) * dailyOutpost
+  }
+
+  /** 升级三选一的实时对比文案：都基于同一套生效公式，不写死静态 Lv.1 效果。 */
+  private getBoonUpgradeDesc(id: string, cur: number, fallback: string): string {
+    const next = cur + 1
+    const pct = (v: number) => `${Math.round(v * 100)}%`
+    let before = ''
+    let after = ''
+    switch (id) {
+      case 'might': before = `全伤 +${pct(cur * 0.14)}`; after = `全伤 +${pct(next * 0.14)}`; break
+      case 'haste': before = `攻速 +${pct(cur * 0.14)}`; after = `攻速 +${pct(next * 0.14)}`; break
+      case 'agility': before = `移速 +${pct(cur * 0.09)} / 闪避冷却 -${pct(cur * 0.10)}`; after = `移速 +${pct(next * 0.09)} / 闪避冷却 -${pct(next * 0.10)}`; break
+      case 'crit': before = `暴击率 +${pct(cur * 0.10)} / 暴伤 +${pct(cur * 0.22)}`; after = `暴击率 +${pct(next * 0.10)} / 暴伤 +${pct(next * 0.22)}`; break
+      case 'weapon_cd': before = `全武装冷却 -${pct(Math.min(0.72, cur * 0.12))}`; after = `全武装冷却 -${pct(Math.min(0.72, next * 0.12))}`; break
+      case 'weapon_size': before = `体积范围 +${pct(cur * 0.14)}`; after = `体积范围 +${pct(next * 0.14)}`; break
+      case 'pickup': before = `拾取范围 +${42 * cur}（上限 +40%）`; after = `拾取范围 +${42 * next}（上限 +40%）`; break
+      case 'regen': before = `最大生命 +${8 * cur} / 每10秒回血 ${cur > 0 ? 3 : 0}`; after = `最大生命 +${8 * next} / 每10秒回血 3`; break
+      case 'b_heavy_frame': before = `最大生命 +${35 * cur} / 减伤 ${pct(heavyFrameReduction(cur))} / 移速 -${2 * cur}%`; after = `最大生命 +${35 * next} / 减伤 ${pct(heavyFrameReduction(next))} / 移速 -${2 * next}%`; break
+      case 'b_vital_power': before = `每20生命全伤 +${(3.5 * cur).toFixed(1)}%`; after = `每20生命全伤 +${(3.5 * next).toFixed(1)}%`; break
+      case 'b_titan_scale': before = `每40生命体积 +${(3.5 * cur).toFixed(1)}%`; after = `每40生命体积 +${(3.5 * next).toFixed(1)}%`; break
+      case 'b_thorn_rebound': before = `反伤 ${pct(1 + Math.max(0, cur - 1) * 0.22)} 最大生命`; after = `反伤 ${pct(1 + Math.max(0, next - 1) * 0.22)} 最大生命`; break
+      case 'b_overheal_shield': before = `溢出转盾 ${pct(1.5 * cur)}`; after = `溢出转盾 ${pct(1.5 * next)}`; break
+      case 'b_eternal_ember': before = `每关永续最大生命 +${12 * cur}`; after = `每关永续最大生命 +${12 * next}`; break
+      default:
+        return cur > 0 ? `Lv.${cur} → Lv.${next} · ${fallback}` : fallback
+    }
+    return cur > 0 ? `Lv.${cur} → Lv.${next} · ${before} → ${after}` : `${fallback}（升级后：${after}）`
   }
 
   private getPrimaryDmgMul(): number {
@@ -5946,7 +6483,8 @@ export class GameController {
       mul += steps * 0.03 * this.boons.c_tempo_wave
     }
     if (this.pacts.has('pact_void_overclock')) mul += 0.18
-    return mul
+    mul += titanScaleBonus(this.player.maxHp, this.boons.b_titan_scale || 0)
+    return Math.min(3.2, mul)
   }
 
   private getProjectileSpeedMul(): number {
@@ -5965,6 +6503,14 @@ export class GameController {
     return 1 + haste + this.gearBonuses.atkSpdBonus + fever + mutUlt + ringBonus + deflectBuff + clockSurge
   }
 
+  private getMaxWeaponSlots(): number {
+    return this.dailyRuleId === 'minimalist' ? 4 : LIMITS.MAX_RELIC_SLOTS
+  }
+
+  private getMaxBoonSlots(): number {
+    return this.dailyRuleId === 'starblade' ? Math.min(LIMITS.MAX_BOON_SLOTS, 6) : LIMITS.MAX_BOON_SLOTS
+  }
+
   private getWeaponRateMul(): number {
     // 武装触发冷却乘法叠加：武装超频祝福 + 器材 + 章节 + 狂热 + 百连狂热 + 契约 + 爱音星海超频
     let cdReduction =
@@ -5981,6 +6527,8 @@ export class GameController {
     if (this.pacts.has('pact_void_overclock')) rate *= 1.28
     if (this.player.anonOverclockTimer > 0) rate *= 1.45
     if (this.talentBonuses.weaponFreqPct > 0) rate *= 1 + this.talentBonuses.weaponFreqPct
+    if (this.pacts.has('pact_burn_life')) rate *= 1.35
+    if (this.dailyRuleId === 'overdrive') rate *= 1.25
     return rate
   }
 
@@ -5999,10 +6547,12 @@ export class GameController {
     const coinCurse = this.stageCoinFlipMode === 'cursed' ? -0.15 : 0
     const feverSpd = this.feverTimer > 0 ? 0.20 : 0
     const anonUlt = this.player.anonOverclockTimer > 0 ? 0.55 : 0
+    const bloodOathMove = this.pacts.has('pact_blood_oath') ? -0.18 : 0
+    const heavyMove = -(this.boons.b_heavy_frame || 0) * 0.02
     return Math.max(
       110,
       base *
-        (1 + agi + pace + frostDash + critEcho + deflectBuff + coinCurse + feverSpd + anonUlt + this.gearBonuses.moveBonus + this.talentBonuses.moveSpeedPct) *
+        (1 + agi + pace + frostDash + critEcho + deflectBuff + coinCurse + feverSpd + anonUlt + this.gearBonuses.moveBonus + this.talentBonuses.moveSpeedPct + bloodOathMove + heavyMove) *
         debugState.overrides.playerSpeedMul
     )
   }
@@ -6017,7 +6567,7 @@ export class GameController {
       clutchCd +
       this.gearBonuses.moveBonus * 0.8 +
       this.talentBonuses.dashCdPct
-    const pactPenalty = this.pacts.has('pact_void_overclock') ? 1.30 : 1.0
+    const pactPenalty = this.pacts.has('pact_void_overclock') ? 1.38 : 1.0
     const charMul = CHARS[this.player.charId].dashCdMul
     return Math.max(0.85, 2.6 * charMul * Math.max(0.45, 1 - red) * pactPenalty)
   }
@@ -6033,7 +6583,8 @@ export class GameController {
     const frostDash = this.dashAfterBuffTimer > 0 ? 0.10 : 0
     const runeBonus = this.inArcaneRune ? 0.2 : 0
     const pactGlass = this.pacts.has('pact_glass_edge') ? 0.20 : 0
-    return Math.min(0.95, base + boon + this.gearBonuses.critBonus + this.talentBonuses.critChance + rift2 + frostDash + runeBonus + pactGlass)
+    const dailyCrit = this.dailyRuleId === 'frenzy' ? 0.20 : 0
+    return Math.min(0.95, base + boon + this.gearBonuses.critBonus + this.talentBonuses.critChance + rift2 + frostDash + runeBonus + pactGlass + dailyCrit)
   }
 
   private getCritDmgMul(): number {
@@ -6041,7 +6592,8 @@ export class GameController {
     const comboLinger = this.boons.c_combo_linger && this.comboStreak >= 50 ? 0.30 : 0
     const nyamuPassive = this.player.charId === 'nyamu' && this.comboStreak >= 30 ? 0.22 : 0
     const pactGlass = this.pacts.has('pact_glass_edge') ? 0.45 : 0
-    return 1.65 + boon + this.gearBonuses.critDmgBonus + this.talentBonuses.critDmgBonus + comboLinger + nyamuPassive + pactGlass
+    const burnLife = this.pacts.has('pact_burn_life') ? 0.40 : 0
+    return 1.65 + boon + this.gearBonuses.critDmgBonus + this.talentBonuses.critDmgBonus + comboLinger + nyamuPassive + pactGlass + burnLife
   }
 
   private getReachMul(): number {
@@ -6061,7 +6613,9 @@ export class GameController {
   getPickupRange(): number {
     const boon = (this.boons.pickup || 0) * 42 + (this.boons.ch_tide_gather || 0) * 30
     const base = 86 + boon + this.gearBonuses.pickupRange + this.talentBonuses.pickupRange
-    return Math.round(base * (this.getSynergyTier('aegis') >= 2 ? 1.35 : 1.0))
+    const bonusPct = Math.min(PICKUP_BONUS_CAP, (base - 86) / 86 + (this.getSynergyTier('aegis') >= 2 ? 0.35 : 0))
+    const blindPenalty = this.pacts.has('pact_blind_fury') ? 0.65 : 1.0
+    return Math.round(86 * (1 + bonusPct) * blindPenalty)
   }
 
   private addOrUpgradeWeapon(id: string): void {
@@ -6070,14 +6624,15 @@ export class GameController {
     if (ex) {
       ex.lv = Math.min(LIMITS.MAX_WEAPON_LV, ex.lv + 1)
       reachedLv = ex.lv
-    } else if (this.relics.length < LIMITS.MAX_RELIC_SLOTS && !this.pacts.has('pact_lone_star')) {
+    } else if (this.relics.length < this.getMaxWeaponSlots() && !this.pacts.has('pact_lone_star')) {
       this.relics.push({ id, lv: 1 })
       reachedLv = 1
     }
     this.rebuildRelicLevels()
     if (reachedLv === 4 || reachedLv === 8) {
       const w = findWeapon(id)
-      this.triggerMicroImpact('heavy', 0, -1)
+      if (reachedLv === 8) this.triggerScreenShake(8)
+      else this.triggerMicroImpact('heavy', 0, -1)
       this.blasts.push({ x: this.player.x, y: this.player.y, r: reachedLv === 8 ? 220 : 150, color: w?.colorNum || 0xfde047, life: 0.45, maxLife: 0.45, rune: true })
       this.addParticles(this.player.x, this.player.y, 0xfde047, 18, 200)
       if (w) {
@@ -6095,7 +6650,7 @@ export class GameController {
     if (id === 'lifesteal' || id === 'vamp' || id === 'charge') return
     const cur = this.boons[id] || 0
     const ownedCount = Object.values(this.boons).filter((v) => v > 0).length
-    if (cur === 0 && ownedCount >= LIMITS.MAX_BOON_SLOTS) return
+    if (cur === 0 && ownedCount >= this.getMaxBoonSlots()) return
     if (cur >= LIMITS.MAX_BOON_LV) return
     if (id === 'regen') {
       if (cur >= LIMITS.MAX_REGEN_STACKS) return
@@ -6115,6 +6670,11 @@ export class GameController {
       this.healPlayer(15, false)
     } else if (id === 'aegis') {
       this.addShield(22)
+    } else if (id === 'b_heavy_frame') {
+      this.player.maxHp += 35
+      this.player.hp += 35
+    } else if (id === 'b_overheal_shield') {
+      this.clampShield()
     }
   }
 
@@ -6179,19 +6739,36 @@ export class GameController {
   private applyPactCard(pactId: string): void {
     this.pacts.add(pactId)
     if (pactId === 'pact_shatter_star') {
-      this.player.maxHp = Math.max(30, Math.round(this.player.maxHp * 0.78))
+      this.player.maxHp = Math.max(30, Math.round(this.player.maxHp * 0.72))
       this.player.hp = Math.min(this.player.hp, this.player.maxHp)
       this.clampShield()
     } else if (pactId === 'pact_greed_prism') {
       this.gold += 120
+    } else if (pactId === 'pact_blood_oath') {
+      const gain = Math.round(this.player.maxHp * 0.45)
+      this.player.maxHp += gain
+      this.player.hp += gain
+    } else if (pactId === 'pact_doom_wheel' && this.relics.length > 0) {
+      const pool = this.relics.filter((r) => r.lv < LIMITS.MAX_WEAPON_LV)
+      for (let i = 0; i < 2 && pool.length > 0; i++) {
+        const idx = Math.floor(Math.random() * pool.length)
+        const r = pool.splice(idx, 1)[0]
+        r.lv = Math.min(LIMITS.MAX_WEAPON_LV, r.lv + 1)
+      }
+      this.rebuildRelicLevels()
     }
   }
 
   private collidesPillar(x: number, y: number, r: number): boolean {
     for (const p of this.pillars) {
-      const cx = Math.max(p.x, Math.min(x, p.x + p.w))
-      const cy = Math.max(p.y, Math.min(y, p.y + p.h))
-      if (Math.hypot(x - cx, y - cy) < r) return true
+      // 写实地标锚点与碰撞严格对齐底座椭圆（anchor 0.5, 0.88）：不再用方形占位体卡脚
+      const cx = p.x + p.w * 0.5
+      const cy = p.y + p.h * 0.88
+      const rx = p.w * 0.58
+      const ry = p.h * 0.42
+      const dx = (x - cx) / (rx + r)
+      const dy = (y - cy) / (ry + r)
+      if (dx * dx + dy * dy < 1) return true
     }
     return false
   }
@@ -6321,8 +6898,9 @@ export class GameController {
   }
 
   private persistSave(inShop: boolean): void {
-    // 调试对局绝不覆盖普通玩家的本地存档
+    // 调试对局绝不覆盖普通玩家的本地存档；每日会话只写自己的独立检查点。
     if (debugState.isDebugRun) return
+    if (this.daily) { this.persistDailyCheckpoint(); return }
     saveRunPayload({
       saveVersion: STORAGE_KEYS.SAVE_VERSION,
       savedAt: Date.now(),
@@ -6332,6 +6910,7 @@ export class GameController {
       mode: this.mode,
       inShop,
       isPactShop: this.isPactShop,
+      runSeed: this.runSeed,
       score: this.score,
       gold: this.gold,
       kills: this.kills,
@@ -6365,6 +6944,7 @@ export class GameController {
 
   private ensureActiveRunForDebug(): void {
     if (this.state === 'title' || this.state === 'gameover') {
+      if (!this.daily) this.runSeed = generateNormalRunSeed()
       const ch = CHARS[this.selectedChar]
       this.player.charId = this.selectedChar
       this.player.maxHp = ch.hp
