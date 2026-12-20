@@ -39,7 +39,8 @@ import {
 } from '../data/stages'
 import { getStageMeta, getChapterRampProgress, getRunCrystalCap, type ChapterId } from '../data/stagesRegistry'
 import { createEmptyTalentBonuses, type HeroTalentBonuses } from '../data/talents'
-import { progression, type GradeStamp } from '../systems/progression'
+import { progression } from '../systems/progression'
+import { computeGradeForRun, type GradeStamp } from '../systems/gradeSystem'
 import { debugState } from '../debug/debugState'
 import { SpatialHashGrid } from '../systems/spatialHash'
 import { ObjectPool } from '../systems/pool'
@@ -324,7 +325,7 @@ export interface GameOverReport {
   crystalsEarned: number
   crystalsTotal: number
   runElapsed: number
-  grade: 'SSS' | 'SS' | 'S' | 'A'
+  grade: GradeStamp
   serial: string
   /** 本局种子：普通局为 SC-XXXXXXXX，每日挑战为当天 DAILY-YYYYMMDD */
   runSeed: string
@@ -6169,13 +6170,7 @@ export class GameController {
   // ============ 结算与快照输出 ============
 
   private computeGrade(victory: boolean): GradeStamp {
-    return this.stageNum >= 15 || this.score >= 35000
-      ? 'SSS'
-      : victory || this.stageNum >= 10 || this.score >= 18000
-        ? 'SS'
-        : this.stageNum >= 5 || this.score >= 8500
-          ? 'S'
-          : 'A'
+    return computeGradeForRun(this.stageNum, victory)
   }
 
   private triggerGameOver(victory: boolean): void {

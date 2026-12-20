@@ -1,8 +1,9 @@
 import type { CharId } from '../data/characters'
 import { ALL_TALENT_NODES, computeHeroTalentBonuses, getHeroTalentTree, type HeroTalentBonuses } from '../data/talents'
+import { normalizeStoredGrade, type GradeStamp } from './gradeSystem'
 import { backupCorruptStorage, isPlainRecord } from './storageSafety'
 
-export type GradeStamp = 'A' | 'S' | 'SS' | 'SSS'
+export type { GradeStamp } from './gradeSystem'
 
 export interface ChapterClearRecord {
   bestStage: number
@@ -136,10 +137,22 @@ class ProgressionStore {
           claimedGrants[key] = { claimedAt: entry.claimedAt, amount: Math.floor(amount) }
         }
       }
+      // 旧版评级让高积分保送 S/SS/SSS；读档时统一按关卡阶梯重算，防止低关卡虚高印章留在档案里。
+      const chapterRecords: Record<string, ChapterClearRecord> = {}
+      if (isPlainRecord(parsed.chapterRecords)) {
+        for (const [chapterId, rawRecord] of Object.entries(parsed.chapterRecords)) {
+          if (!isPlainRecord(rawRecord)) continue
+          const rawStage = Math.floor(Number(rawRecord.bestStage) || 0)
+          const bestStage = Math.max(0, rawStage)
+          const cleared = rawRecord.cleared === true
+          const bestGrade = cleared ? 'SSS' : bestStage > 0 ? normalizeStoredGrade(bestStage) : undefined
+          chapterRecords[chapterId] = { bestStage, cleared, ...(bestGrade ? { bestGrade } : {}) }
+        }
+      }
       return {
         unlockedChapters: Array.from(new Set([...def.unlockedChapters, ...(Array.isArray(parsed.unlockedChapters) ? (parsed.unlockedChapters as unknown[]).filter((id): id is string => typeof id === 'string') : [])])),
         unlockedHeroes: Array.from(new Set([...def.unlockedHeroes, ...(Array.isArray(parsed.unlockedHeroes) ? (parsed.unlockedHeroes as unknown[]).filter((id): id is string => typeof id === 'string') : [])])) as CharId[],
-        chapterRecords: isPlainRecord(parsed.chapterRecords) ? parsed.chapterRecords : {},
+        chapterRecords,
         endlessUnlocked: Boolean(parsed.endlessUnlocked),
         starCrystals: Math.max(0, Math.floor(Number(parsed.starCrystals) || 0)),
         unlockedTalents,
@@ -314,8 +327,10 @@ class ProgressionStore {
     const clampedStage = Math.min(15, Math.max(prev.bestStage, stageNum))
     const cleared = prev.cleared || allowChapterClearUnlock
     let bestGrade = prev.bestGrade
-    if (grade && (!bestGrade || GRADE_RANK[grade] > GRADE_RANK[bestGrade])) {
-      bestGrade = grade
+    // 写入端也只认关卡阶梯，即使旧调用方递来被积分抬高的印章也不能污染档案。
+    const earnedGrade = grade ? normalizeStoredGrade(stageNum) : undefined
+    if (earnedGrade && (!bestGrade || GRADE_RANK[earnedGrade] > GRADE_RANK[bestGrade])) {
+      bestGrade = earnedGrade
     }
     this.data.chapterRecords[chapterId] = { bestStage: clampedStage, cleared, bestGrade }
 

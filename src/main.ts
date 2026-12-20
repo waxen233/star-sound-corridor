@@ -3,6 +3,7 @@ import { type CharId } from './data/characters'
 import { HEROES_REGISTRY, getHeroMeta, isHeroPlayableNow, type BandId } from './data/heroesRegistry'
 import { STAGES_REGISTRY, getStageMeta, isChapterPlayableNow, type ChapterId } from './data/stagesRegistry'
 import { progression } from './systems/progression'
+import { GRADE_RULE_COPY } from './systems/gradeSystem'
 import { SYNERGIES, WEAPONS, findWeapon, getWeaponUnlockHint, isWeaponAvailableForRun } from './data/weapons'
 import { getHeroTalentTree, type TalentNodeDef } from './data/talents'
 import { ALL_BOONS, PACT_CARDS, TIER_LABEL, findBoon } from './data/items'
@@ -1100,6 +1101,8 @@ async function bootstrap(): Promise<void> {
     const stamp = $('sc-rep-stamp')
     stamp.textContent = rep.grade
     stamp.className = `sc-grade-stamp${rep.grade === 'SSS' || rep.grade === 'SS' ? ' is-gold' : ''}`
+    stamp.title = GRADE_RULE_COPY
+    stamp.setAttribute('aria-label', `${rep.grade} 评级。${GRADE_RULE_COPY}`)
 
     $('sc-rep-stage').textContent = `第 ${rep.stageNum} 关`
     $('sc-rep-score').textContent = String(rep.score)

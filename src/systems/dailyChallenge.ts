@@ -3,6 +3,7 @@ import { STAGES_REGISTRY, type ChapterId } from '../data/stagesRegistry'
 import { SYNERGIES, WEAPONS, isWeaponAvailableForRun, type SynergyTag } from '../data/weapons'
 import { createSeededRng, hashSeed } from './seededRng'
 import { backupCorruptStorage, isPlainRecord } from './storageSafety'
+import { normalizeStoredGrade } from './gradeSystem'
 
 export type DailyRuleId =
   | 'red_market' | 'blood_trial' | 'overdrive' | 'frenzy' | 'starblade'
@@ -171,6 +172,10 @@ function isValidDayState(value: unknown): boolean {
     (value.firstRecord === null || isPlainRecord(value.firstRecord)) &&
     (value.practiceBest === null || isPlainRecord(value.practiceBest))
 }
+function normalizeStoredRunRecord(record: DailyRunRecord): DailyRunRecord {
+  const stageNum = Number(record.stageNum)
+  return { ...record, grade: normalizeStoredGrade(Number.isFinite(stageNum) ? stageNum : 1) }
+}
 export function loadDailyStore(): DailyStoreV1 {
   if (!canStore()) return { version: 1, days: {} }
   let raw: string | null = null
@@ -184,7 +189,15 @@ export function loadDailyStore(): DailyStoreV1 {
     }
     const days: Record<string, DailyDayState> = {}
     for (const [date, day] of Object.entries(parsed.days)) {
-      if (isValidDayState(day)) days[date] = day as unknown as DailyDayState
+      if (!isValidDayState(day)) continue
+      const valid = day as unknown as DailyDayState
+      // 旧每日战报同样按新关卡阶梯重算印章，刷新后不再显示“第1关 S”。
+      days[date] = {
+        ...valid,
+        firstRecord: valid.firstRecord ? normalizeStoredRunRecord(valid.firstRecord) : null,
+        practiceBest: valid.practiceBest ? normalizeStoredRunRecord(valid.practiceBest) : null,
+        history: (valid.history as unknown[]).filter(isPlainRecord).map((r) => normalizeStoredRunRecord(r as unknown as DailyRunRecord))
+      }
     }
     return { version: 1, days }
   } catch {

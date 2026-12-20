@@ -1,7 +1,8 @@
 import { STORAGE_KEYS } from '../data/config'
+import { normalizeStoredGrade, type GradeStamp } from './gradeSystem'
 
 export type LocalScoreMode = 'normal' | 'hard' | 'endless'
-export type LocalScoreGrade = 'SSS' | 'SS' | 'S' | 'A'
+export type LocalScoreGrade = GradeStamp
 
 export interface LocalScoreRecord {
   id: string
@@ -26,7 +27,6 @@ export type LocalScoreInput = Omit<LocalScoreRecord, 'id' | 'at' | 'uploaded' | 
 export const MAX_LOCAL_SCORES = 200
 
 const MODES: LocalScoreMode[] = ['normal', 'hard', 'endless']
-const GRADES: LocalScoreGrade[] = ['SSS', 'SS', 'S', 'A']
 
 export const LOCAL_MODE_LABEL: Record<LocalScoreMode, string> = {
   normal: '标准模式',
@@ -55,14 +55,16 @@ function normalizeRecord(raw: unknown): LocalScoreRecord | null {
   if (!Number.isFinite(maxCombo) || maxCombo < 0) return null
   if (!Number.isFinite(durationSec) || durationSec < 0) return null
   const mode = MODES.includes(r.mode as LocalScoreMode) ? (r.mode as LocalScoreMode) : 'normal'
-  const grade = GRADES.includes(r.grade as LocalScoreGrade) ? (r.grade as LocalScoreGrade) : 'A'
+  // 历史记录也按新阶梯读档重算，旧版凭积分拿到的虚高印章会即时降回应得评级。
+  const normalizedStage = Math.round(stage)
+  const grade = normalizeStoredGrade(normalizedStage)
   return {
     id: r.id,
     at,
     char: typeof r.char === 'string' ? r.char : '',
     charName: typeof r.charName === 'string' && r.charName ? r.charName : '未知行者',
     chapterName: typeof r.chapterName === 'string' ? r.chapterName : '',
-    stage: Math.round(stage),
+    stage: normalizedStage,
     mode,
     score: Math.round(score),
     grade,

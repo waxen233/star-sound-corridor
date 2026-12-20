@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "audit:seeds": "node scripts/auditSeedPools.mjs",
     "audit:engine": "node scripts/auditEngine.mjs",
-    "audit:daily": "node scripts/auditDailyResume.mjs"
+    "audit:daily": "node scripts/auditDailyResume.mjs",
+    "audit:grades": "node scripts/auditGrades.mjs"
   },
   "dependencies": {
     "pixi.js": "^8.9.2"

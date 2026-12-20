@@ -2336,6 +2336,8 @@ body {
   animation: sc-stamp-slam 0.34s cubic-bezier(0.2, 1.4, 0.4, 1);
 }
 .sc-grade-stamp.is-gold { border-color: #b45309; color: #b45309; }
+.sc-grade-wrap { display: flex; flex-direction: column; align-items: center; gap: 1px; }
+.sc-grade-rule { font-size: 9px; line-height: 1.2; font-weight: 800; color: #57534e; letter-spacing: 0.03em; white-space: nowrap; }
 @keyframes sc-stamp-slam {
   from { opacity: 0; transform: scale(2.1) rotate(-22deg); }
   to { opacity: 1; transform: scale(1) rotate(-11deg); }
