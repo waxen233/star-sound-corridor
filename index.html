@@ -411,6 +411,10 @@
                 <button id="sc-btn-upload" class="sc-btn sc-btn-accent" type="submit">上传成绩</button>
               </form>
               <span id="sc-upload-msg" class="sc-upload-msg"></span>
+              <div id="sc-rep-online-row" class="sc-rep-online-row" hidden>
+                <span id="sc-rep-online-msg" class="sc-rep-online-msg"></span>
+                <button id="sc-btn-online-retry" class="sc-btn sc-btn-dark sc-rep-online-retry" type="button" hidden>重试上榜</button>
+              </div>
             </div>
           </div>
 
@@ -484,13 +488,15 @@
         <div class="sc-panel-head sc-daily-head">
           <div>
             <span class="sc-daily-kicker">每日星音挑战 / 全员同卷</span>
-            <h2>今日星音简报 <span id="sc-daily-countdown" class="sc-daily-countdown">距离刷新 00:00:00</span></h2>
+            <h2><span id="sc-daily-title-text">今日星音简报</span> <span id="sc-daily-countdown" class="sc-daily-countdown">距离刷新 00:00:00</span></h2>
           </div>
           <div class="sc-daily-head-right">
             <span id="sc-daily-seed" class="sc-daily-seed">DAILY-00000000</span>
+            <button id="sc-btn-daily-board" class="sc-btn sc-btn-dark sc-daily-board-link" type="button" hidden>每日榜单</button>
             <button id="sc-btn-close-daily" class="sc-btn sc-btn-dark" type="button">关闭</button>
           </div>
         </div>
+        <div id="sc-daily-main-view" class="sc-daily-view">
         <div class="sc-daily-body">
           <div class="sc-daily-left">
             <div class="sc-daily-stage-card">
@@ -529,6 +535,41 @@
         <div class="sc-daily-foot">
           <span id="sc-daily-status" class="sc-daily-status">今日首战尚未开始 · 同种子 · 零练度差 · 全武装开放</span>
           <button id="sc-btn-start-daily" class="sc-btn sc-btn-accent sc-daily-start" type="button">开启今日首战</button>
+        </div>
+        </div>
+        <div id="sc-daily-board-view" class="sc-daily-view sc-lb-view" hidden>
+          <div class="sc-lb-toolbar">
+            <div class="sc-lb-tabs" role="tablist" aria-label="每日榜单日期">
+              <button id="sc-lb-tab-today" class="sc-lb-tab is-active" type="button" role="tab" aria-selected="true">今日榜</button>
+              <button id="sc-lb-tab-yesterday" class="sc-lb-tab" type="button" role="tab" aria-selected="false">昨日榜</button>
+            </div>
+            <div class="sc-lb-identity">
+              <span class="sc-lb-identity-label">匿名行者</span>
+              <button id="sc-btn-edit-nick" class="sc-lb-nick-btn" type="button">修改昵称</button>
+            </div>
+          </div>
+          <form id="sc-lb-nick-form" class="sc-lb-nick-form" hidden>
+            <input id="sc-lb-nick-input" type="text" maxlength="12" autocomplete="off" spellcheck="false" placeholder="1~12 字符，留空自动使用默认代号" aria-label="在线榜昵称" />
+            <button id="sc-btn-save-nick" class="sc-btn sc-btn-accent" type="submit">保存昵称</button>
+            <button id="sc-btn-cancel-nick" class="sc-btn sc-btn-dark" type="button">取消</button>
+            <span id="sc-lb-nick-hint" class="sc-lb-nick-hint">未填写将使用默认代号上榜</span>
+          </form>
+          <div class="sc-lb-summary">
+            <span id="sc-lb-date-label" class="sc-lb-date-label">今日首战日榜</span>
+            <span id="sc-lb-count" class="sc-lb-count">上榜 0 人</span>
+            <span class="sc-lb-rule">同一天 · 同一份考卷 · 每人一张首战票</span>
+          </div>
+          <div class="sc-lb-table-head" aria-hidden="true">
+            <span>排名</span><span>昵称</span><span>到达关卡</span><span>分数</span><span>用时</span><span>最终武装</span>
+          </div>
+          <div id="sc-lb-list" class="sc-lb-list" role="tabpanel" aria-live="polite">
+            <div class="sc-lb-placeholder">正在连接星音榜…</div>
+          </div>
+          <div id="sc-lb-me" class="sc-lb-me" hidden></div>
+          <div class="sc-daily-foot sc-lb-foot">
+            <span id="sc-lb-foot-note" class="sc-daily-status">榜单仅公开匿名行者代号，不显示邮箱或设备信息。</span>
+            <button id="sc-btn-back-to-brief" class="sc-btn sc-btn-dark" type="button">返回今日简报</button>
+          </div>
         </div>
       </div>
     </section>

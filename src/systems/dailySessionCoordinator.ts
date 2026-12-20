@@ -25,6 +25,7 @@ export interface DailyReportDaily {
   attemptKind: 'official' | 'practice'
   featuredSynergies?: string[]
   runId?: string
+  onlineTicketId?: string
   voidedByDebug?: boolean
 }
 export interface DailySettlementReport {

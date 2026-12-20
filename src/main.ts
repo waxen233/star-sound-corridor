@@ -36,6 +36,20 @@ import {
 import { beginDailySession, settleDailyRun } from './systems/dailySessionCoordinator'
 import { loadDailyCheckpoint } from './systems/dailyResume'
 import {
+  defaultOnlineNickname,
+  fetchDailyOnlineLeaderboard,
+  formatOnlineDuration,
+  isOnlineLeaderboardEnabled,
+  loadDailyIdentity,
+  requestDailyOnlineTicket,
+  sanitizeOnlineNickname,
+  setDailyNickname,
+  submitDailyOnlineScore,
+  type DailyOnlineSubmitResult,
+  type OnlineLeaderboardData,
+  type OnlineLeaderboardEntry
+} from './systems/dailyOnline'
+import {
   beginDailyAttempt,
   claimDailyReward,
   formatDailyDate,
@@ -103,6 +117,13 @@ async function bootstrap(): Promise<void> {
   let currentDaily: DailyChallengeConfig | null = null
   let currentDailyRewardNotice = ''
   let dailyClockTimer: number | null = null
+  let onlineBoardDay: 'today' | 'yesterday' = 'today'
+  let onlineBoardData: OnlineLeaderboardData | null = null
+  let onlineBoardRequestToken = 0
+  let onlineDefaultName = '星音旅人#----'
+  type OnlineReportState = { state: 'idle' | 'submitting' | 'ok' | 'unavailable'; message: string; result?: DailyOnlineSubmitResult }
+  let currentOnlineReportState: OnlineReportState = { state: 'idle', message: '' }
+  const onlineSubmitJobs = new WeakMap<object, Promise<DailyOnlineSubmitResult>>()
   let currentLocalScoreId: string | null = null
   let bannerTimer: number | null = null
   let cutInTimer: number | null = null
@@ -253,6 +274,11 @@ async function bootstrap(): Promise<void> {
       currentReport = report
       currentLocalScoreId = null
       currentDailyRewardNotice = ''
+      currentOnlineReportState = canSubmitOnlineReport(report)
+        ? (report.daily?.onlineTicketId
+            ? { state: 'submitting', message: '正在确认本机战报并提交在线榜…' }
+            : { state: 'unavailable', message: '本机纪录已保存 · 在线榜暂不可用' })
+        : { state: 'idle', message: '' }
       if (report.daily) {
         // 生产结算统一交给零 DOM 协调层；调试作废、首战锁定、幂等发奖都在锁内完成。
         void settleDailyRun(report).then((settled) => {
@@ -263,6 +289,9 @@ async function bootstrap(): Promise<void> {
             syncDailyNavDot()
           }
           if (currentReport === report) renderConcertTicketReport(report)
+          if (settled.recorded && canSubmitOnlineReport(report) && report.daily?.onlineTicketId) {
+            void submitOnlineReport(report)
+          }
         })
       }
       if (!report.isDebugRun && !report.daily) {
@@ -544,11 +573,119 @@ async function bootstrap(): Promise<void> {
     $('sc-daily-dot').classList.toggle('is-done', Boolean(day.firstRecord))
   }
 
+  function currentOnlineNickname(): string {
+    const identity = loadDailyIdentity()
+    return identity.nickname || onlineDefaultName
+  }
+
+  function updateOnlineNickButton(): void {
+    const btn = $<HTMLButtonElement>('sc-btn-edit-nick')
+    const identity = loadDailyIdentity()
+    btn.textContent = identity.nickname || onlineDefaultName
+    btn.title = identity.nickname ? '修改在线榜昵称' : '设置在线榜昵称（当前为默认代号）'
+  }
+
+  async function refreshOnlineDefaultNickname(): Promise<void> {
+    const identity = loadDailyIdentity()
+    onlineDefaultName = await defaultOnlineNickname(identity.deviceToken)
+    updateOnlineNickButton()
+    if (!$('sc-daily-board-view').hidden) renderDailyLeaderboard()
+  }
+
+  function renderDailyLeaderboard(): void {
+    if (!isOnlineLeaderboardEnabled()) return
+    const list = $('sc-lb-list')
+    const meBox = $('sc-lb-me')
+    const data = onlineBoardData
+    const targetDate = onlineBoardDay === 'today' ? formatDailyDate() : formatDailyDate(new Date(Date.now() - 86400000))
+    $('sc-lb-date-label').textContent = `${onlineBoardDay === 'today' ? '今日首战日榜' : '昨日首战日榜'} · ${data?.date || targetDate}`
+    $('sc-lb-count').textContent = data ? `上榜 ${data.totalPlayers} 人` : '正在读取'
+    $('sc-lb-tab-today').classList.toggle('is-active', onlineBoardDay === 'today')
+    $('sc-lb-tab-yesterday').classList.toggle('is-active', onlineBoardDay === 'yesterday')
+    $('sc-lb-tab-today').setAttribute('aria-selected', String(onlineBoardDay === 'today'))
+    $('sc-lb-tab-yesterday').setAttribute('aria-selected', String(onlineBoardDay === 'yesterday'))
+    updateOnlineNickButton()
+    if (!data) {
+      list.innerHTML = '<div class="sc-lb-placeholder">正在连接星音榜…</div>'
+      meBox.hidden = true
+      return
+    }
+    const entries = data.entries || []
+    if (entries.length === 0) {
+      list.innerHTML = `<div class="sc-lb-placeholder">${onlineBoardDay === 'today' ? '今日暂无上榜记录，完成正式首战即可成为第一位星音行者！' : '昨日暂无上榜记录。'}</div>`
+    } else {
+      list.innerHTML = entries.map((entry: OnlineLeaderboardEntry) => {
+        const weaponIcons = (entry.weapons || []).slice(0, 6).map((id) => {
+          const w = findWeapon(id)
+          if (!w) return ''
+          return `<span class="sc-lb-weapon" style="--w-col:${w.colorHex}" title="${escapeHtml(w.name)}">${getSvgIcon(id)}</span>`
+        }).join('')
+        return `<div class="sc-lb-row${entry.isMe ? ' is-me' : ''}">
+          <span class="sc-lb-rank${entry.rank <= 3 ? ' is-top' : ''}"><b>${entry.rank}</b></span>
+          <span class="sc-lb-name">${escapeHtml(entry.nickname)}${entry.isMe ? '<em>我</em>' : ''}</span>
+          <span class="sc-lb-stage">第 ${entry.stageReached} 关</span>
+          <span class="sc-lb-score">${entry.score.toLocaleString('zh-CN')}</span>
+          <span class="sc-lb-time">${formatOnlineDuration(entry.durationSec)}</span>
+          <span class="sc-lb-weapons">${weaponIcons || '<i class="sc-lb-no-weapons">未持武装</i>'}</span>
+        </div>`
+      }).join('')
+    }
+    const mine = data.myEntry || entries.find((e) => e.isMe) || null
+    if (mine) {
+      meBox.hidden = false
+      meBox.innerHTML = `<span class="sc-lb-me-tag">我的首战</span><span class="sc-lb-me-name">${escapeHtml(mine.nickname)}</span><span class="sc-lb-me-rank">第 ${mine.rank} 名</span><span class="sc-lb-me-total">共 ${data.totalPlayers} 人</span><span class="sc-lb-me-score">${mine.score.toLocaleString('zh-CN')} 分 · 第 ${mine.stageReached} 关</span><span class="sc-lb-me-good">本机已上榜</span>`
+    } else {
+      meBox.hidden = true
+      meBox.innerHTML = ''
+    }
+  }
+
+  async function loadDailyLeaderboard(): Promise<void> {
+    if (!isOnlineLeaderboardEnabled()) return
+    const token = ++onlineBoardRequestToken
+    onlineBoardData = null
+    $('sc-lb-foot-note').textContent = '榜单仅公开匿名行者代号，不显示邮箱或设备信息。'
+    renderDailyLeaderboard()
+    const date = onlineBoardDay === 'today' ? formatDailyDate() : formatDailyDate(new Date(Date.now() - 86400000))
+    const data = await fetchDailyOnlineLeaderboard(date)
+    if (token !== onlineBoardRequestToken) return
+    if (!data) {
+      if (!$('sc-daily-board-view').hidden) {
+        onlineBoardData = {
+          date,
+          today: formatDailyDate(),
+          yesterday: formatDailyDate(new Date(Date.now() - 86400000)),
+          entries: [],
+          myEntry: null,
+          totalPlayers: 0
+        }
+        renderDailyLeaderboard()
+        $('sc-lb-list').innerHTML = '<div class="sc-lb-placeholder is-error">在线榜暂不可用，本机战绩与每日奖励不受影响。</div>'
+        $('sc-lb-count').textContent = '连接失败'
+        $('sc-lb-foot-note').textContent = '在线榜服务暂不可达；本地首战成绩和奖励仍已安全保存。'
+      }
+      return
+    }
+    onlineBoardData = data
+    renderDailyLeaderboard()
+  }
+
+  function showDailyView(view: 'brief' | 'board'): void {
+    const board = view === 'board'
+    $('sc-daily-main-view').hidden = board
+    $('sc-daily-board-view').hidden = !board
+    $('sc-daily-title-text').textContent = board ? '今日星音榜' : '今日星音简报'
+    $('sc-btn-daily-board').hidden = !isOnlineLeaderboardEnabled() || board
+    if (board) void loadDailyLeaderboard()
+  }
+
   function renderDailyModal(): void {
     const date = formatDailyDate()
     const cfg = generateDailyChallenge(date)
     currentDaily = cfg
     const day = getDailyDayState(date, cfg.seed)
+    $('sc-btn-daily-board').hidden = !isOnlineLeaderboardEnabled()
+    $('sc-daily-title-text').textContent = $('sc-daily-board-view').hidden ? '今日星音简报' : '今日星音榜'
     $('sc-daily-seed').textContent = cfg.seed
     $('sc-daily-date').textContent = `${date} · 东八区 00:00 刷新`
     $('sc-daily-chapter').textContent = `第 ${cfg.chapterIndex} 章 · ${cfg.chapterName}`
@@ -590,7 +727,13 @@ async function bootstrap(): Promise<void> {
     if (clock) clock.textContent = `距离刷新 ${formatCountdown(msUntilDailyReset())}`
     if (!$('sc-daily-modal').hidden) {
       const shown = $('sc-daily-date').textContent.slice(0, 10)
-      if (shown !== formatDailyDate()) renderDailyModal()
+      if (shown !== formatDailyDate()) {
+        renderDailyModal()
+        if (!$('sc-daily-board-view').hidden) {
+          onlineBoardDay = 'today'
+          void loadDailyLeaderboard()
+        }
+      }
     }
   }
 
@@ -598,6 +741,13 @@ async function bootstrap(): Promise<void> {
     game.audio.unlock()
     game.audio.vinylSlide()
     renderDailyModal()
+    $('sc-daily-main-view').hidden = false
+    $('sc-daily-board-view').hidden = true
+    $('sc-daily-title-text').textContent = '今日星音简报'
+    if (isOnlineLeaderboardEnabled()) {
+      updateOnlineNickButton()
+      void refreshOnlineDefaultNickname()
+    }
     tickDailyClock()
     $('sc-daily-modal').hidden = false
     if (dailyClockTimer !== null) window.clearInterval(dailyClockTimer)
@@ -606,6 +756,9 @@ async function bootstrap(): Promise<void> {
 
   function closeDailyModal(): void {
     $('sc-daily-modal').hidden = true
+    $('sc-daily-main-view').hidden = false
+    $('sc-daily-board-view').hidden = true
+    $('sc-lb-nick-form').hidden = true
     if (dailyClockTimer !== null) { window.clearInterval(dailyClockTimer); dailyClockTimer = null }
   }
 
@@ -1016,10 +1169,68 @@ async function bootstrap(): Promise<void> {
       }
     }
     $('sc-btn-copy-report').hidden = !rep.daily
+    renderOnlineReportState(rep)
     void fetchRankPreview()
   }
 
   // null 表示榜单服务不可达/返回异常；[] 表示服务正常但尚无上榜记录
+  function canSubmitOnlineReport(rep: GameOverReport): boolean {
+    return isOnlineLeaderboardEnabled() && Boolean(rep.daily) && rep.daily?.attemptKind === 'official' &&
+      !rep.isDebugRun && !rep.daily?.voidedByDebug
+  }
+
+  function renderOnlineReportState(rep: GameOverReport): void {
+    const row = $('sc-rep-online-row')
+    const msg = $('sc-rep-online-msg')
+    const retry = $<HTMLButtonElement>('sc-btn-online-retry')
+    if (!rep.daily || !canSubmitOnlineReport(rep)) {
+      row.hidden = true
+      return
+    }
+    row.hidden = false
+    row.dataset.state = currentOnlineReportState.state
+    msg.textContent = currentOnlineReportState.message
+    retry.hidden = !(currentOnlineReportState.state === 'unavailable' && Boolean(rep.daily.onlineTicketId))
+  }
+
+  function submitOnlineReport(rep: GameOverReport, force = false): Promise<DailyOnlineSubmitResult> {
+    const existing = onlineSubmitJobs.get(rep)
+    if (existing && !force) return existing
+    const ticketId = rep.daily?.onlineTicketId || ''
+    if (!ticketId || !canSubmitOnlineReport(rep)) {
+      const result: DailyOnlineSubmitResult = { status: 'unavailable', reason: 'no_ticket' }
+      currentOnlineReportState = { state: 'unavailable', message: '本机纪录已保存 · 在线榜暂不可用', result }
+      if (currentReport === rep) renderConcertTicketReport(rep)
+      return Promise.resolve(result)
+    }
+    currentOnlineReportState = { state: 'submitting', message: '正在提交今日在线榜，请稍候…' }
+    if (currentReport === rep) renderConcertTicketReport(rep)
+    const job = submitDailyOnlineScore(ticketId, rep).then((result) => {
+      if (result.status === 'ok') {
+        currentOnlineReportState = {
+          state: 'ok',
+          message: `在线榜已上榜 · 第 ${result.myRank} 名 / 共 ${result.totalPlayers} 人`,
+          result
+        }
+      } else {
+        currentOnlineReportState = {
+          state: 'unavailable',
+          message: '本机纪录已保存 · 在线榜暂不可用，可稍后重试',
+          result
+        }
+      }
+      if (currentReport === rep) renderConcertTicketReport(rep)
+      return result
+    }).catch(() => {
+      const failed: DailyOnlineSubmitResult = { status: 'unavailable', reason: 'network' }
+      currentOnlineReportState = { state: 'unavailable', message: '本机纪录已保存 · 在线榜暂不可用，可稍后重试', result: failed }
+      if (currentReport === rep) renderConcertTicketReport(rep)
+      return failed
+    })
+    onlineSubmitJobs.set(rep, job)
+    return job
+  }
+
   async function fetchLeaderboard(): Promise<RankRecord[] | null> {
     try {
       const res = await fetch(`${STORAGE_KEYS.RANK_API}/top?page=1&size=15`, { method: 'GET' })
@@ -1036,12 +1247,31 @@ async function bootstrap(): Promise<void> {
     const box = $('sc-rep-rank-list')
     const title = $('sc-rep-rank-title')
     if (currentReport?.daily) {
+      if (isOnlineLeaderboardEnabled()) {
+        title.textContent = '今日首战榜（在线）'
+        box.innerHTML = '<div class="sc-rank-row"><span>--</span><span>正在连接星音榜...</span><span></span><span></span></div>'
+        const repRef = currentReport
+        if (!repRef?.daily) return
+        const dailyDate = repRef.daily.date
+        const data = await fetchDailyOnlineLeaderboard(dailyDate)
+        if (currentReport !== repRef) return
+        if (data) {
+          const top = data.entries.slice(0, 5)
+          box.innerHTML = top.length > 0
+            ? top.map((entry) =>
+                `<div class="sc-rank-row${entry.isMe ? ' is-me' : ''}"><span>第${entry.rank}</span><span>${escapeHtml(entry.nickname)}</span><span>第 ${entry.stageReached} 关</span><span>${entry.score.toLocaleString('zh-CN')}</span></div>`
+              ).join('') +
+              `<div class="sc-local-offline-note">${data.totalPlayers} 人上榜${data.myEntry ? ` · 我的排名第 ${data.myEntry.rank} 名` : ''}</div>`
+            : '<div class="sc-rank-row"><span>--</span><span>今日暂无上榜记录，正式首战完成后可成为第一位星音行者</span><span></span><span></span></div>'
+          return
+        }
+      }
       title.textContent = '今日首战榜（本机）'
       const day = getDailyDayState(currentReport.daily.date, currentReport.daily.seed)
       const first = day.firstRecord
       box.innerHTML = first
         ? `<div class="sc-rank-row"><span>首战</span><span>${escapeHtml(first.charName)}</span><span>第 ${first.stageNum} 关</span><span>${first.score}</span></div>
-           <div class="sc-local-offline-note">全服日榜暂未拆分接入时，首战成绩仅保存在本机；可复制战绩分享给同好。</div>`
+           <div class="sc-local-offline-note">在线榜暂不可用，以上为本机首战记录；可复制战绩分享给同好。</div>`
         : '<div class="sc-rank-row"><span>--</span><span>本机暂无今日首战记录</span><span></span><span></span></div>'
       return
     }
@@ -1435,15 +1665,73 @@ async function bootstrap(): Promise<void> {
   $('sc-btn-daily-title').addEventListener('click', () => openDailyModal())
   $('sc-btn-close-daily').addEventListener('click', () => closeDailyModal())
   $('sc-daily-modal').addEventListener('click', (e) => { if (e.target === $('sc-daily-modal')) closeDailyModal() })
+  $('sc-btn-daily-board').addEventListener('click', () => {
+    game.audio.vinylSlide()
+    showDailyView('board')
+  })
+  $('sc-btn-back-to-brief').addEventListener('click', () => {
+    game.audio.vinylSlide()
+    onlineBoardRequestToken++
+    showDailyView('brief')
+  })
+  $('sc-lb-tab-today').addEventListener('click', () => {
+    if (onlineBoardDay === 'today') return
+    onlineBoardDay = 'today'
+    game.audio.vinylSlide()
+    void loadDailyLeaderboard()
+  })
+  $('sc-lb-tab-yesterday').addEventListener('click', () => {
+    if (onlineBoardDay === 'yesterday') return
+    onlineBoardDay = 'yesterday'
+    game.audio.vinylSlide()
+    void loadDailyLeaderboard()
+  })
+  $('sc-btn-edit-nick').addEventListener('click', () => {
+    const form = $('sc-lb-nick-form')
+    const input = $<HTMLInputElement>('sc-lb-nick-input')
+    form.hidden = false
+    input.value = loadDailyIdentity().nickname
+    $('sc-lb-nick-hint').textContent = input.value ? `${Array.from(input.value).length}/12 字符 · 仅保存在本机` : '未填写将使用默认代号上榜'
+    input.focus()
+    input.select()
+  })
+  $<HTMLInputElement>('sc-lb-nick-input').addEventListener('input', (event) => {
+    const raw = (event.target as HTMLInputElement).value
+    const clean = sanitizeOnlineNickname(raw)
+    $('sc-lb-nick-hint').textContent = clean ? `${Array.from(clean).length}/12 字符 · 仅保存在本机` : '留空将使用默认代号上榜'
+  })
+  $('sc-btn-cancel-nick').addEventListener('click', () => {
+    $('sc-lb-nick-form').hidden = true
+  })
+  $('sc-lb-nick-form').addEventListener('submit', (event) => {
+    event.preventDefault()
+    const input = $<HTMLInputElement>('sc-lb-nick-input')
+    const identity = setDailyNickname(input.value)
+    input.value = identity.nickname
+    $('sc-lb-nick-form').hidden = true
+    game.audio.vinylSlide()
+    updateOnlineNickButton()
+    if (!$('sc-daily-board-view').hidden) void loadDailyLeaderboard()
+  })
+  $('sc-btn-online-retry').addEventListener('click', () => {
+    const rep = currentReport
+    if (!rep?.daily?.onlineTicketId || !canSubmitOnlineReport(rep)) return
+    void submitOnlineReport(rep, true)
+  })
   $('sc-btn-start-daily').addEventListener('click', () => {
     const cfg = currentDaily || generateDailyChallenge(formatDailyDate())
     void (async () => {
       // 调试预览绝不消耗/锁定玩家今日正式首战资格；正式开局走存储锁。
       const debugEnabled = debugState.enabled
       const kind = await beginDailySession(cfg, { debugEnabled })
+      let onlineTicketId: string | null = null
+      if (kind === 'official' && !debugEnabled) {
+        const ticket = await requestDailyOnlineTicket(cfg)
+        if (ticket.status === 'ok') onlineTicketId = ticket.ticketId
+      }
       currentDaily = cfg
       closeDailyModal()
-      game.startDailyChallenge(cfg, kind)
+      game.startDailyChallenge(cfg, kind, onlineTicketId)
       if (debugEnabled) debugState.markDebugRun()
     })()
   })
@@ -1549,6 +1837,7 @@ async function bootstrap(): Promise<void> {
     $('sc-pause-title').textContent = '探索暂停'
     $('sc-btn-resume').textContent = '继续探索'
     $('sc-btn-quit').hidden = false
+    $('sc-btn-quit').textContent = game.daily && game.dailyAttemptKind === 'official' && !debugState.isDebugRun ? '结算并返回星图' : '返回星图'
     game.togglePause()
   })
   $('sc-btn-resume').addEventListener('click', () => {
@@ -1559,7 +1848,14 @@ async function bootstrap(): Promise<void> {
       game.togglePause()
     }
   })
-  $('sc-btn-quit').addEventListener('click', () => game.returnToTitle())
+  $('sc-btn-quit').addEventListener('click', () => {
+    if (game.daily && game.dailyAttemptKind === 'official' && !debugState.isDebugRun && !pauseOpenedFromLobby) {
+      if (!window.confirm('按当前探索进度结算今日星音战报并返回星图？\n本次结算将占用今日首战资格，复盘不会覆盖首战成绩。')) return
+      game.abandonDailyRunForSettlement()
+      return
+    }
+    game.returnToTitle()
+  })
 
   $('sc-btn-draft-reroll').addEventListener('click', () => {
     game.rerollDraftOptions()
@@ -1586,8 +1882,15 @@ async function bootstrap(): Promise<void> {
       const cfg = currentDaily && currentDaily.date === date ? currentDaily : generateDailyChallenge(date)
       const debugEnabled = debugState.enabled
       void beginDailySession(cfg, { debugEnabled }).then((kind) => {
-        game.startDailyChallenge(cfg, kind)
-        if (debugEnabled) debugState.markDebugRun()
+        void (async () => {
+          let onlineTicketId: string | null = null
+          if (kind === 'official' && !debugEnabled) {
+            const ticket = await requestDailyOnlineTicket(cfg)
+            if (ticket.status === 'ok') onlineTicketId = ticket.ticketId
+          }
+          game.startDailyChallenge(cfg, kind, onlineTicketId)
+          if (debugEnabled) debugState.markDebugRun()
+        })()
       })
       return
     }

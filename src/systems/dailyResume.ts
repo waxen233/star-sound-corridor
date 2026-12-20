@@ -14,6 +14,8 @@ export interface DailyCheckpoint {
   seed: string
   runId: string
   attemptKind: 'official' | 'practice'
+  /** V5：正式首战在服务端申请到的一次性票据；续玩继续沿用，练习/离线时缺省。 */
+  onlineTicketId?: string | null
   phase: DailyCheckpointPhase
   payload: Record<string, unknown>
   rng: Record<DailyRngStream, number>
@@ -49,6 +51,10 @@ export function loadDailyCheckpoint(): DailyCheckpoint | null {
     for (const s of DAILY_RNG_STREAMS) if (typeof d.rng[s] !== 'number' || !Number.isFinite(d.rng[s])) {
       backupCorruptStorage(DAILY_CHECKPOINT_KEY, raw, 'daily checkpoint RNG stream is invalid')
       return null
+    }
+    if (d.onlineTicketId !== undefined && d.onlineTicketId !== null &&
+        (typeof d.onlineTicketId !== 'string' || !/^[A-Za-z0-9-]{16,64}$/.test(d.onlineTicketId))) {
+      delete d.onlineTicketId
     }
     return d as unknown as DailyCheckpoint
   } catch {

@@ -1,0 +1,8 @@
+name = "waxen-starcorridor"
+compatibility_date = "2026-12-20"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DAILY_DB"
+database_name = "star-corridor-daily-db"
+database_id = "d989c78d-ab7b-465a-8a3d-669a14986c91"

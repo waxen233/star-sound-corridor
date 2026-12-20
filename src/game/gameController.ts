@@ -344,6 +344,7 @@ export interface GameOverReport {
     attemptKind: 'official' | 'practice'
     featuredSynergies: string[]
     runId?: string
+    onlineTicketId?: string
     voidedByDebug?: boolean
   }
 }
@@ -709,6 +710,8 @@ export class GameController {
   /** 每日首战若中途碰了调试，保留首战已锁资格但立刻作废本局检查点与结算入账。 */
   dailyVoidedByDebug = false
   private dailyRunId = ''
+  /** V5：正式首战的一次性在线榜票据；持久化进每日检查点，结算时提交。 */
+  dailyOnlineTicketId: string | null = null
 
   constructor(hooks: GameHooks) {
     this.hooks = hooks
@@ -772,6 +775,7 @@ export class GameController {
       seed: this.runSeed,
       runId: this.dailyRunId,
       attemptKind: this.dailyAttemptKind || 'practice',
+      onlineTicketId: this.dailyOnlineTicketId,
       phase,
       payload: this.buildDailyRuntimePayload(),
       rng
@@ -797,6 +801,7 @@ export class GameController {
     this.dailyRuleId = cfg.rule.id
     this.dailyVoidedByDebug = false
     this.dailyRunId = cp.runId
+    this.dailyOnlineTicketId = cp.onlineTicketId || null
     this.dailyStreams = {
       stage: createSeededRng(`${cfg.seed}:stage`),
       draft: createSeededRng(`${cfg.seed}:draft`),
@@ -844,6 +849,7 @@ export class GameController {
     this.dailyAttemptKind = null
     this.dailyVoidedByDebug = false
     this.dailyRunId = ''
+    this.dailyOnlineTicketId = null
     this.runSeed = generateNormalRunSeed()
     this.dailyRuleId = null
     this.dailyStreams = null
@@ -851,7 +857,7 @@ export class GameController {
   }
 
   /** 每日星音挑战专用启动：所有数值随机都走当天规范种子 */
-  startDailyChallenge(config: DailyChallengeConfig, kind: 'official' | 'practice'): void {
+  startDailyChallenge(config: DailyChallengeConfig, kind: 'official' | 'practice', onlineTicketId: string | null = null): void {
     this.clearDailyCheckpoint()
     this.daily = config
     this.dailyAttemptKind = kind
@@ -859,6 +865,7 @@ export class GameController {
     this.dailyRuleId = config.rule.id
     this.dailyVoidedByDebug = false
     this.dailyRunId = makeDailyRunId(config.date, kind === 'official')
+    this.dailyOnlineTicketId = kind === 'official' ? onlineTicketId : null
     // 按用途拆分五条独立子流：选牌、商店、刷新、战斗互不消耗彼此的随机数
     this.dailyStreams = {
       stage: createSeededRng(`${config.seed}:stage`),
@@ -1112,6 +1119,12 @@ export class GameController {
     this.clearStageEntities()
     this.audio.setBgmScene('lobby')
     this.setState('title')
+  }
+
+  /** V5：每日探索暂停时主动结算当前进度并回到战报；本地与在线提交仍由既有结算链路处理。 */
+  abandonDailyRunForSettlement(): void {
+    if (!this.daily || this.state === 'title' || this.state === 'gameover') return
+    this.triggerGameOver(false)
   }
 
   triggerDash(): void {
@@ -6286,6 +6299,7 @@ export class GameController {
         attemptKind: dailyAttemptKind || 'practice',
         featuredSynergies: dailyContext.featuredSynergies.map((id) => SYNERGIES[id].name),
         runId: this.dailyRunId,
+        onlineTicketId: this.dailyOnlineTicketId || undefined,
         voidedByDebug: this.dailyVoidedByDebug
       } : undefined
     })
